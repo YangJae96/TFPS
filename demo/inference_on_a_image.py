@@ -154,6 +154,8 @@ if __name__ == "__main__":
         "--checkpoint_path", "-p", type=str, required=True, help="path to checkpoint file"
     )
     parser.add_argument("--image_path", "-i", type=str, required=True, help="path to image file")
+    parser.add_argument("--save_name", "-s", type=str, required=True, help="path to image file")
+
     parser.add_argument("--text_prompt", "-t", type=str, required=True, help="text prompt")
     parser.add_argument(
         "--output_dir", "-o", type=str, default="outputs", required=True, help="output directory"
@@ -180,6 +182,8 @@ if __name__ == "__main__":
     box_threshold = args.box_threshold
     text_threshold = args.text_threshold
     token_spans = args.token_spans
+
+    save_name = args.save_name
 
     # make dir
     os.makedirs(output_dir, exist_ok=True)
@@ -211,4 +215,4 @@ if __name__ == "__main__":
     }
     # import ipdb; ipdb.set_trace()
     image_with_box = plot_boxes_to_image(image_pil, pred_dict)[0]
-    image_with_box.save(os.path.join(output_dir, "pred.jpg"))
+    image_with_box.save(os.path.join(output_dir, save_name))
