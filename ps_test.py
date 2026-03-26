@@ -1,6 +1,7 @@
 import argparse
 import os
 import sys
+from datasets.build import build_dataset
 
 import numpy as np
 import torch
@@ -87,6 +88,8 @@ def get_grounding_output(model, image, caption, box_threshold, text_threshold=No
     caption = caption.strip()
     if not caption.endswith("."):
         caption = caption + "."
+
+    print("caption == ",caption)
     device = "cuda" if not cpu_only else "cpu"
     model = model.to(device)
     image = image.to(device)
@@ -96,7 +99,8 @@ def get_grounding_output(model, image, caption, box_threshold, text_threshold=No
     boxes = outputs["pred_boxes"][0]  # (nq, 4)
 
     # filter output
-    if token_spans is None:
+    ### print("token_spans == ",token_spans) ### It is None
+    if token_spans is None: ### Code go here
         logits_filt = logits.cpu().clone()
         boxes_filt = boxes.cpu().clone()
         filt_mask = logits_filt.max(dim=1)[0] > box_threshold
@@ -116,6 +120,7 @@ def get_grounding_output(model, image, caption, box_threshold, text_threshold=No
                 pred_phrases.append(pred_phrase)
     else:
         # given-phrase mode
+        print("hello")
         positive_maps = create_positive_map_from_span(
             model.tokenizer(text_prompt),
             token_span=token_spans
@@ -200,6 +205,21 @@ if __name__ == "__main__":
         text_threshold = None
         print("Using token_spans. Set the text_threshold to None.")
 
+
+
+    ################# Load person search testset #####################
+
+    ### Load gallery images and query captions per ID
+
+    gallery_dataset = build_dataset(args)
+    query_dataset = build_dataset(args, query=True)
+
+    
+
+    exit()
+    
+
+    ################# Iterate gallery set and predict ################
 
     # run model
     boxes_filt, pred_phrases = get_grounding_output(
