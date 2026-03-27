@@ -12,7 +12,12 @@ import torch
 # from mmcv.utils import TORCH_VERSION, Registry, build_from_cfg, digit_version
 from torch.utils.data import DataLoader
 
-from .prw_tbps import PRWDataset
+from .prw import PRW
+from .cuhk_sysu import CUHKSYSU
+from tabulate import tabulate
+
+
+from .transforms import build_transforms
 
 # from .samplers import (ClassAwareSampler, DistributedGroupSampler,
 #                        DistributedSampler, GroupSampler, InfiniteBatchSampler,
@@ -28,39 +33,79 @@ from .prw_tbps import PRWDataset
 #     resource.setrlimit(resource.RLIMIT_NOFILE, (soft_limit, hard_limit))
 
 
-def build_dataset(args, query=False):
+def print_statistics(dataset):
+    """
+    Print dataset statistics.
+    """
+    num_imgs = len(dataset.annotations)
+    num_boxes = 0
+    pid_set = set()
+    for anno in dataset.annotations:
+        num_boxes += anno["boxes"].shape[0]
+        for pid in anno["pids"]:
+            pid_set.add(pid)
+    statistics = {
+        "dataset": dataset.name,
+        "split": dataset.split,
+        "num_images": num_imgs,
+        "num_boxes": num_boxes,
+    }
+    if dataset.name != "CUHK-SYSU" or dataset.split != "query":
+        pid_list = sorted(list(pid_set))
+        if dataset.split == "query":
+            if len(pid_list) > 0:
+                num_pids, min_pid, max_pid = len(pid_list), min(pid_list), max(pid_list)
+            else:
+                num_pids, min_pid, max_pid = 0, 0, 0
+            statistics.update(
+                {
+                    "num_labeled_pids": num_pids,
+                    "min_labeled_pid": int(min_pid),
+                    "max_labeled_pid": int(max_pid),
+                }
+            )
+        else:
+            if dataset.name != 'PoseTrackPSearch':
+                unlabeled_pid = pid_list[-1]
+                pid_list = pid_list[:-1]  # remove unlabeled pid
+                num_pids, min_pid, max_pid = len(pid_list), min(pid_list), max(pid_list)
+                statistics.update(
+                    {
+                        "num_labeled_pids": num_pids,
+                        "min_labeled_pid": int(min_pid),
+                        "max_labeled_pid": int(max_pid),
+                        "unlabeled_pid": int(unlabeled_pid),
+                    }
+                )
+            else:
+                num_pids, min_pid, max_pid = len(pid_list), min(pid_list), max(pid_list)
+                statistics.update(
+                    {
+                        "num_labeled_pids": num_pids,
+                        "min_labeled_pid": int(min_pid),
+                        "max_labeled_pid": int(max_pid)
+                    }
+                )
+    print(f"=> {dataset.name}-{dataset.split} loaded:\n" + create_small_table(statistics))
+
+    if dataset.name == 'CUHK-SYSU' and dataset.split == 'query':
+        num_pids = 0 
+    return num_pids
+
+
+
+def build_dataset(root, dataset_name, split='gallery'):
     # print("dataset == ",dataset)
 
-    if query:
-        dataset = PRWDataset(data_root='/root/workplace/dataset/prw',
-                 ann_file=None,
-                 img_list_file='frame_test.mat',
-                 pipeline=None,
-                 query_test_pipeline=None,
-                 classes=('person', ),
-                 img_prefix='',
-                 seg_prefix=None,
-                 proposal_file=None,
-                 gallery_file=None,
-                 test_mode=False,
-                 gallery=False,
-                 query=True,
-                 filter_empty_gt=True)
-    else:
-        dataset = PRWDataset(data_root='/root/workplace/dataset/prw',
-                 ann_file=None,
-                 img_list_file='frame_test.mat',
-                 pipeline=None,
-                 query_test_pipeline=None,
-                 classes=('person', ),
-                 img_prefix='',
-                 seg_prefix=None,
-                 proposal_file=None,
-                 gallery_file=None,
-                 test_mode=False,
-                 gallery=True,
-                 query=False,
-                 filter_empty_gt=True)
+
+    transforms = build_transforms(is_train=False)
+
+    if dataset_name == "PRW":
+        dataset = PRW(root, transforms, split)
+    elif dataset_name == "CUHK-SYSU":
+        dataset = CUHKSYSU(root, transforms, split)
+    _ = print_statistics(dataset)
+
 
     return dataset
 
@@ -194,3 +239,26 @@ def build_dataset(args, query=False):
 #     np.random.seed(worker_seed)
 #     random.seed(worker_seed)
 #     torch.manual_seed(worker_seed)
+#                           Misc                           #
+# -------------------------------------------------------- #
+def create_small_table(small_dict):
+    """
+    Create a small table using the keys of small_dict as headers. This is only
+    suitable for small dictionaries.
+
+    Args:
+        small_dict (dict): a result dictionary of only a few items.
+
+    Returns:
+        str: the table as a string.
+    """
+    keys, values = tuple(zip(*small_dict.items()))
+    table = tabulate(
+        [values],
+        headers=keys,
+        tablefmt="pipe",
+        floatfmt=".3f",
+        stralign="center",
+        numalign="center",
+    )
+    return table

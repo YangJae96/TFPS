@@ -1,0 +1,125 @@
+# CUDA_VISIBLE_DEVICES=7 python ps_test.py \
+#   -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+#   -p weights/groundingdino_swint_ogc.pth \
+#   -t "purple shirt . black shorts . grey sneakers . black socks . purple t-shirt . grey shoes . a person" \
+#   --dataset_root /root/workplace/dataset/prw \
+#   -o outputs/prw_results-new-conf \
+#   --save_vis
+
+
+
+# CUDA_VISIBLE_DEVICES=7 python ps_test.py \
+#   -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+#   -p weights/groundingdino_swint_ogc.pth \
+#   -t "purple shirt . black shorts . grey sneakers . black socks . purple t-shirt . grey shoes . a person" \
+#   --dataset_root /root/workplace/dataset/prw \
+#   -o outputs/prw_results-batch \
+#   --save_vis
+
+
+
+# CUDA_VISIBLE_DEVICES=7 python ps_test.py \
+#   -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+#   -p weights/groundingdino_swint_ogc.pth \
+#   -t "white shirt . grey pants . grey shoes . pink sleeveless shirt . grey trousers . a person" \
+#   --dataset_root /root/workplace/dataset/prw \
+#   -o outputs/prw_results-gt-compare 
+# #   --save_vis
+
+
+# CUDA_VISIBLE_DEVICES=7 python ps_test.py \
+#   -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+#   -p weights/groundingdino_swint_ogc.pth \
+#   -t "white shirt . grey pants . grey shoes . pink sleeveless shirt . grey trousers . a person" \
+#   --dataset_root /root/workplace/dataset/prw \
+#   -o outputs/prw_results-all-gallery3 \
+#   --save_vis
+
+
+
+
+# CUDA_VISIBLE_DEVICES=7 python ps_test.py \
+#   -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+#   -p weights/groundingdino_swint_ogc.pth \
+#   -t "white shirt . grey pants . grey shoes . pink sleeveless shirt . grey trousers . a person" \
+#   --dataset "CUHK-SYSU" \
+#   --dataset_root /root/workplace/dataset/CUHK-SYSU \
+#   -o outputs/cuhksysu/results-all-gallery1 \
+#   --save_vis
+
+
+
+CUDA_VISIBLE_DEVICES=0 python ps_test.py \
+  -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+  -p weights/groundingdino_swint_ogc.pth \
+  -t "white shirt . grey pants . grey shoes . pink sleeveless shirt . grey trousers . a person" \
+  --dataset "PRW" \
+  --dataset_root /root/workplace/dataset/prw \
+  -o outputs/prw/swin-tiny-multi-prompt-thres-0.3-autocast-neptune-server \
+  --box_threshold 0.3 
+#   --save_vis
+  
+#   --batch_size 32 \
+
+
+CUDA_VISIBLE_DEVICES=7 python ps_test.py \
+  -c groundingdino/config/GroundingDINO_SwinB_cfg.py \
+  -p weights/groundingdino_swinb_cogcoor.pth \
+  -t "white shirt . grey pants . grey shoes . pink sleeveless shirt . grey trousers . a person" \
+  --dataset "PRW" \
+  --dataset_root /root/workplace/dataset/prw \
+  -o outputs/prw/swin-base-multi-prompt-thres-0.4 \
+  --box_threshold 0.4 \
+  --save_vis
+
+
+CUDA_VISIBLE_DEVICES=6 python ps_test.py \
+  -c groundingdino/config/GroundingDINO_SwinB_cfg.py \
+  -p weights/groundingdino_swinb_cogcoor.pth \
+  -t "white shirt . grey pants . grey shoes . pink sleeveless shirt . grey trousers . a person" \
+  --dataset "CUHK-SYSU" \
+  --dataset_root /root/workplace/dataset/CUHK-SYSU \
+  -o outputs/cuhksysu/swin-base-multi-prompt-thres-0.1 \
+  --box_threshold 0.1 \
+  --save_vis
+  
+#   -t "white shirt . grey pants . grey shoes . pink sleeveless shirt . grey trousers . a person" \
+
+
+
+CUDA_VISIBLE_DEVICES=0 python ps_test_batch.py \
+  -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+  -p weights/groundingdino_swint_ogc.pth \
+  -t "white shirt . grey pants . grey shoes . pink sleeveless shirt . grey trousers . a person" \
+  --dataset "PRW" \
+  --dataset_root /root/workplace/dataset/prw \
+  -o outputs/prw/swin-tiny-multi-prompt-thres-0.3-autocast-neptune-server \
+  --batch_size 64 \
+  --box_threshold 0.3 
+
+
+
+  CUDA_VISIBLE_DEVICES=0 python ps_test_batch.py \
+  -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+  -p weights/groundingdino_swint_ogc.pth \
+  -t "dummy" \
+  --phrase_json /path/to/prw_tbps_phrases.json \
+  --num_queries 500 \
+  --dataset PRW \
+  --dataset_root /root/workplace/dataset/prw \
+  -o outputs/prw_500queries \
+  --batch_size 8
+
+
+
+
+CUDA_VISIBLE_DEVICES=0 python ps_test_subset_query.py \
+  -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+  -p weights/groundingdino_swint_ogc.pth \
+  -t "dummy" \
+  --phrase_json "prw_tbps_phrases.json" \
+  --num_queries 3 \
+  --dataset PRW \
+  --dataset_root /root/workplace/dataset/prw \
+  -o outputs/prw_3queries \
+  --batch_size 8
