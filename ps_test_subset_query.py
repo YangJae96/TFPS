@@ -38,7 +38,7 @@ class GalleryDataset(torch.utils.data.Dataset):
     def __init__(self, annotations):
         self.annotations = annotations
         self.transform = T.Compose([
-            T.RandomResize([800], max_size=1333),
+            T.RandomResize([600], max_size=900),
             T.ToTensor(),
             T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
         ])
@@ -59,64 +59,85 @@ def collate_fn(batch):
     return list(images), list(names), list(widths), list(heights)
 
 
-def get_grounding_output_batch(model, images, caption, tokenized_caption,box_threshold, text_threshold, device="cuda"):
-    """
-    배치 추론: 여러 이미지 + 동일 캡션 → 이미지별 결과
-    
-    Args:
-        images: list of tensor (각각 3, H_i, W_i)
-    Returns:
-        list of (boxes_filt, phrases, confs)
-    """
+def normalize_caption(caption):
     caption = caption.lower().strip()
     if not caption.endswith("."):
         caption = caption + "."
+    return caption
 
+
+def build_text_dict_cache(model, caption, device="cuda"):
+    normalized_caption = normalize_caption(caption)
+    with torch.no_grad():
+        text_dict_cache = model.encode_captions([normalized_caption], device)
+    tokenized_caption = model.tokenizer(normalized_caption)
+    return normalized_caption, tokenized_caption, text_dict_cache
+
+
+def get_grounding_output_batch(
+    model,
+    images,
+    caption,
+    tokenized_caption,
+    box_threshold,
+    text_threshold,
+    device="cuda",
+    text_dict_cache=None,
+):
+    """
+    배치 추론: 여러 이미지 + 동일 캡션 → 이미지별 결과
+
+    Args:
+        images: list of tensor (각각 3, H_i, W_i)
+        text_dict_cache: query caption에 대해 미리 계산한 text_dict
+    Returns:
+        list of (boxes_filt, phrases, confs)
+    """
+    caption = normalize_caption(caption)
     batch_size = len(images)
-    
-    # 배치 내 최대 크기로 패딩
+
     max_h = max(img.shape[1] for img in images)
     max_w = max(img.shape[2] for img in images)
-    
+
     padded = torch.zeros(batch_size, 3, max_h, max_w, device=device)
     mask = torch.ones(batch_size, max_h, max_w, dtype=torch.bool, device=device)
-    
+
     for i, img in enumerate(images):
         _, h, w = img.shape
         padded[i, :, :h, :w] = img.to(device)
         mask[i, :h, :w] = False
-    
-    captions = [caption] * batch_size
-    
+
+    tokenizer = model.tokenizer
+
     with torch.no_grad():
-        # with autocast():
         with torch.amp.autocast("cuda"):
-            outputs = model(NestedTensor(padded, mask), captions=captions)
-    
-    logits = outputs["pred_logits"].sigmoid()  # (B, nq, 256)
-    boxes = outputs["pred_boxes"]               # (B, nq, 4)
-    
-    # tokenizer = model.tokenizer
-    # tokenized = tokenizer(caption)
-    
+            if text_dict_cache is not None:
+                outputs = model(NestedTensor(padded, mask), text_dict=text_dict_cache)
+            else:
+                captions = [caption] * batch_size
+                outputs = model(NestedTensor(padded, mask), captions=captions)
+
+    logits = outputs["pred_logits"].sigmoid()
+    boxes = outputs["pred_boxes"]
+
     results = []
     for b in range(batch_size):
         logits_b = logits[b].cpu()
         boxes_b = boxes[b].cpu()
-        
+
         filt_mask = logits_b.max(dim=1)[0] > box_threshold
         logits_filt = logits_b[filt_mask]
         boxes_filt = boxes_b[filt_mask]
-        
+
         phrases = []
         confs = []
         for logit in logits_filt:
             phrase = get_phrases_from_posmap(logit > text_threshold, tokenized_caption, tokenizer)
             phrases.append(phrase)
             confs.append(logit.max().item())
-        
+
         results.append((boxes_filt, phrases, np.array(confs)))
-    
+
     return results
 
 def load_image(image_path):
@@ -398,20 +419,27 @@ if __name__ == "__main__":
         
         print(f"\n[Query {q_idx+1}/{num_eval_queries}] ID={query_id}, prompt: {query_prompt[:]}...")
 
-        gallery_results = []
+        text_encode_start = time.time()
+        normalized_query_prompt, tokenized_caption, text_dict_cache = build_text_dict_cache(
+            model, query_prompt, device=args.device
+        )
+        text_encode_time = time.time() - text_encode_start
+        print(f"  Cached text features in {text_encode_time:.3f}s")
 
-        tokenizer = model.tokenizer
-        tokenized_caption = tokenizer(query_prompt)
+        gallery_results = []
 
         for batch_images, batch_names, batch_widths, batch_heights in tqdm(
             gallery_loader, desc=f"Q{q_idx+1} gallery", leave=False
         ):
-
-
             batch_outputs = get_grounding_output_batch(
-                model, batch_images, query_prompt,tokenized_caption,
-                args.box_threshold, args.text_threshold,
-                device=args.device
+                model,
+                batch_images,
+                normalized_query_prompt,
+                tokenized_caption,
+                args.box_threshold,
+                args.text_threshold,
+                device=args.device,
+                text_dict_cache=text_dict_cache,
             )
 
             for (boxes_filt, phrases, confs), img_name, img_w, img_h in \
@@ -486,6 +514,7 @@ if __name__ == "__main__":
                 "n_with_score": int(n_with_score),
                 "n_gallery": int(len(gallery_results)),
                 "query_time_sec": float(q_elapsed),
+                "text_encode_time_sec": float(text_encode_time),
             },
         })
 
