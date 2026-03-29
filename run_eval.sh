@@ -113,7 +113,7 @@ CUDA_VISIBLE_DEVICES=0 python ps_test_batch.py \
 
 
 
-CUDA_VISIBLE_DEVICES=0 python ps_test_subset_query.py \
+CUDA_VISIBLE_DEVICES=1 python prw_eval.py \
   -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
   -p weights/groundingdino_swint_ogc.pth \
   -t "dummy" \
@@ -121,5 +121,25 @@ CUDA_VISIBLE_DEVICES=0 python ps_test_subset_query.py \
   --num_queries 3 \
   --dataset PRW \
   --dataset_root /root/workplace/dataset/prw \
-  -o outputs/prw_3queries \
+  -o outputs/prw_3queries-exp2 \
   --batch_size 8
+
+
+
+
+CUDA_VISIBLE_DEVICES=1 python cuhk_eval.py \
+  -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
+  -p weights/groundingdino_swint_ogc.pth \
+  -t "dummy" \
+  --num_queries 3 \
+  --dataset CUHK-SYSU \
+  --dataset_root /root/workplace/dataset/CUHK-SYSU \
+  -o outputs/cuhksysu_3queries-exp2 \
+  --batch_size 8
+
+
+
+  CUDA_VISIBLE_DEVICES=0 python ps_test_subset_query.py   -c groundingdino/config/GroundingDINO_SwinT_OGC.py   -p weights/groundingdino_swint_ogc.pth  -t "dummy" --phrase_json "prw_tbps_phrases.json" --num_queries 2100 --dataset PRW --dataset_root /root/workplace/dataset/prw -o outputs/prw_2100queries-600x900 --batch_size 8
+
+
+  CUDA_VISIBLE_DEVICES=1 python ps_test_subset_query.py   -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth  -t "dummy" --phrase_json "cuhk_sysu_tbps_phrases.json" --num_queries 3 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o outputs/cuhksysu_3queries-600x900 --batch_size 8

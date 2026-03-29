@@ -1,0 +1,573 @@
+import argparse
+import os
+import sys
+import json
+import huepy as hue
+from datasets.build import build_dataset
+import pickle
+import numpy as np
+import torch
+import time
+import json
+from PIL import Image, ImageDraw, ImageFont
+
+import groundingdino.datasets.transforms as T
+from groundingdino.models import build_model
+from groundingdino.util import box_ops
+from groundingdino.util.slconfig import SLConfig
+from groundingdino.util.utils import clean_state_dict, get_phrases_from_posmap
+from tqdm import tqdm
+
+from torch.cuda.amp import autocast
+
+from utils.eval_func import eval_detection, evaluate_per_query
+from groundingdino.util.misc import nested_tensor_from_tensor_list as NestedTensor
+# =====================================================================
+# Grounding DINO 유틸리티 함수들
+# =====================================================================
+
+from groundingdino.util.misc import NestedTensor
+
+import os
+import warnings
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+warnings.filterwarnings("ignore")
+
+class GalleryDataset(torch.utils.data.Dataset):
+    """갤러리 이미지를 GD 입력 포맷으로 변환하는 Dataset"""
+    def __init__(self, annotations):
+        self.annotations = annotations
+        self.transform = T.Compose([
+            T.RandomResize([600], max_size=900),
+            T.ToTensor(),
+            T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ])
+    
+    def __len__(self):
+        return len(self.annotations)
+    
+    def __getitem__(self, idx):
+        anno = self.annotations[idx]
+        image_pil = Image.open(anno["img_path"]).convert("RGB")
+        img_w, img_h = image_pil.size
+        image_tensor, _ = self.transform(image_pil, None)
+        return image_tensor, anno["img_name"], img_w, img_h
+
+def collate_fn(batch):
+    """배치 내 이미지 크기가 다르므로 리스트로 반환"""
+    images, names, widths, heights = zip(*batch)
+    return list(images), list(names), list(widths), list(heights)
+
+
+def normalize_caption(caption):
+    caption = caption.lower().strip()
+    if not caption.endswith("."):
+        caption = caption + "."
+    return caption
+
+
+def build_text_dict_cache(model, caption, device="cuda"):
+    normalized_caption = normalize_caption(caption)
+    with torch.no_grad():
+        text_dict_cache = model.encode_captions([normalized_caption], device)
+    tokenized_caption = model.tokenizer(normalized_caption)
+    return normalized_caption, tokenized_caption, text_dict_cache
+
+
+def get_grounding_output_batch(
+    model,
+    images,
+    caption,
+    tokenized_caption,
+    box_threshold,
+    text_threshold,
+    device="cuda",
+    text_dict_cache=None,
+):
+    """
+    배치 추론: 여러 이미지 + 동일 캡션 → 이미지별 결과
+
+    Args:
+        images: list of tensor (각각 3, H_i, W_i)
+        text_dict_cache: query caption에 대해 미리 계산한 text_dict
+    Returns:
+        list of (boxes_filt, phrases, confs)
+    """
+    caption = normalize_caption(caption)
+    batch_size = len(images)
+
+    max_h = max(img.shape[1] for img in images)
+    max_w = max(img.shape[2] for img in images)
+
+    padded = torch.zeros(batch_size, 3, max_h, max_w, device=device)
+    mask = torch.ones(batch_size, max_h, max_w, dtype=torch.bool, device=device)
+
+    for i, img in enumerate(images):
+        _, h, w = img.shape
+        padded[i, :, :h, :w] = img.to(device)
+        mask[i, :h, :w] = False
+
+    tokenizer = model.tokenizer
+
+    with torch.no_grad():
+        with torch.amp.autocast("cuda"):
+            if text_dict_cache is not None:
+                outputs = model(NestedTensor(padded, mask), text_dict=text_dict_cache)
+            else:
+                captions = [caption] * batch_size
+                outputs = model(NestedTensor(padded, mask), captions=captions)
+
+    logits = outputs["pred_logits"].sigmoid()
+    boxes = outputs["pred_boxes"]
+
+    results = []
+    for b in range(batch_size):
+        logits_b = logits[b].cpu()
+        boxes_b = boxes[b].cpu()
+
+        filt_mask = logits_b.max(dim=1)[0] > box_threshold
+        logits_filt = logits_b[filt_mask]
+        boxes_filt = boxes_b[filt_mask]
+
+        phrases = []
+        confs = []
+        for logit in logits_filt:
+            phrase = get_phrases_from_posmap(logit > text_threshold, tokenized_caption, tokenizer)
+            phrases.append(phrase)
+            confs.append(logit.max().item())
+
+        results.append((boxes_filt, phrases, np.array(confs)))
+
+    return results
+
+def load_image(image_path):
+    image_pil = Image.open(image_path).convert("RGB")
+    transform = T.Compose([
+        T.RandomResize([800], max_size=1333),
+        T.ToTensor(),
+        T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+    image, _ = transform(image_pil, None)
+    return image_pil, image
+
+
+def load_model(model_config_path, model_checkpoint_path, device="cuda"):
+    args = SLConfig.fromfile(model_config_path)
+    args.device = device
+    model = build_model(args)
+    checkpoint = torch.load(model_checkpoint_path, map_location="cpu")
+    model.load_state_dict(clean_state_dict(checkpoint["model"]), strict=False)
+    model.eval()
+    return model
+
+
+def boxes_cxcywh_to_xyxy(boxes, img_w, img_h):
+    """
+    Grounding DINO 출력 (0~1 정규화 cxcywh) → 절대 좌표 xyxy 변환
+    """
+    boxes = boxes.clone()
+    boxes = boxes * torch.Tensor([img_w, img_h, img_w, img_h])
+    boxes[:, :2] -= boxes[:, 2:] / 2  # cx,cy → x1,y1
+    boxes[:, 2:] += boxes[:, :2]       # w,h → x2,y2
+    return boxes.numpy()
+
+
+
+
+
+def compute_matching_score(person_boxes, phrase_boxes, phrase_confs, phrase_labels, num_total_phrases):
+    scores = np.zeros(len(person_boxes))
+    
+    for i, p_box in enumerate(person_boxes):
+        matched_conf_sum = 0.0
+        for j, a_box in enumerate(phrase_boxes):
+            cx = (a_box[0] + a_box[2]) / 2
+            cy = (a_box[1] + a_box[3]) / 2
+            if p_box[0] <= cx <= p_box[2] and p_box[1] <= cy <= p_box[3]:
+                matched_conf_sum += phrase_confs[j]
+        
+        # 전체 phrase 개수로 나눠서 정규화 (0~1 범위)
+        scores[i] = matched_conf_sum / num_total_phrases if num_total_phrases > 0 else 0.0
+    
+    return scores
+
+
+def separate_person_and_phrases(boxes_xyxy, phrases, confs, person_keywords=("person", "man", "woman")):
+    """
+    GD 출력에서 person bbox와 phrase(속성) bbox를 분리
+    """
+    person_mask = []
+    for phrase in phrases:
+        is_person = any(kw in phrase.lower() for kw in person_keywords)
+        person_mask.append(is_person)
+    person_mask = np.array(person_mask)
+    
+    person_boxes = boxes_xyxy[person_mask]
+    person_confs = confs[person_mask]
+    
+    phrase_boxes = boxes_xyxy[~person_mask]
+    phrase_confs = confs[~person_mask]
+    phrase_labels = [p for p, m in zip(phrases, person_mask) if not m]
+    
+    return person_boxes, person_confs, phrase_boxes, phrase_confs, phrase_labels
+
+
+def convert_gallery_results_to_dets(gallery_results):
+    """
+    gallery_results를 eval_detection 입력 포맷인
+    list of ndarray (N, 5) [x1, y1, x2, y2, score] 로 변환
+    """
+    gallery_dets = []
+    for result in gallery_results:
+        if len(result["person_boxes"]) > 0:
+            gallery_dets.append(np.asarray(result["person_boxes"], dtype=np.float32))
+        else:
+            gallery_dets.append(np.empty((0, 5), dtype=np.float32))
+    return gallery_dets
+
+
+def _draw_histogram(draw, values, panel_box, title, color, bins=10, value_range=(0.0, 1.0)):
+    x0, y0, x1, y1 = panel_box
+    pad = 28
+    left = x0 + pad + 18
+    right = x1 - pad
+    top = y0 + pad + 22
+    bottom = y1 - pad - 24
+
+    draw.rounded_rectangle(panel_box, radius=18, fill=(248, 249, 251), outline=(210, 214, 220), width=2)
+    draw.text((x0 + pad, y0 + pad - 2), title, fill=(25, 30, 36))
+    draw.line((left, top, left, bottom), fill=(110, 118, 129), width=2)
+    draw.line((left, bottom, right, bottom), fill=(110, 118, 129), width=2)
+
+    if len(values) == 0:
+        draw.text((left + 20, top + 20), "No data", fill=(120, 120, 120))
+        return
+
+    hist, edges = np.histogram(values, bins=bins, range=value_range)
+    max_count = int(hist.max()) if hist.max() > 0 else 1
+    bar_gap = 6
+    width = right - left
+    height = bottom - top
+    bar_width = max(8, int((width - bar_gap * (bins - 1)) / bins))
+
+    for i, count in enumerate(hist):
+        bx0 = left + i * (bar_width + bar_gap)
+        bx1 = bx0 + bar_width
+        bar_h = 0 if max_count == 0 else (count / max_count) * (height - 10)
+        by0 = bottom - bar_h
+        draw.rectangle((bx0, by0, bx1, bottom), fill=color)
+        draw.text((bx0, bottom + 6), f"{edges[i]:.1f}", fill=(90, 98, 108))
+        if count > 0:
+            draw.text((bx0 + 2, by0 - 14), str(int(count)), fill=(60, 66, 74))
+
+    draw.text((left - 10, top - 8), str(max_count), fill=(90, 98, 108))
+    draw.text((right - 28, bottom + 6), f"{value_range[1]:.1f}", fill=(90, 98, 108))
+
+
+def _draw_scatter(draw, xs, ys, panel_box, title, color, x_label="Recall", y_label="AP"):
+    x0, y0, x1, y1 = panel_box
+    pad = 28
+    left = x0 + pad + 18
+    right = x1 - pad
+    top = y0 + pad + 22
+    bottom = y1 - pad - 24
+
+    draw.rounded_rectangle(panel_box, radius=18, fill=(248, 249, 251), outline=(210, 214, 220), width=2)
+    draw.text((x0 + pad, y0 + pad - 2), title, fill=(25, 30, 36))
+    draw.line((left, top, left, bottom), fill=(110, 118, 129), width=2)
+    draw.line((left, bottom, right, bottom), fill=(110, 118, 129), width=2)
+    draw.text((right - 40, bottom + 6), x_label, fill=(90, 98, 108))
+    draw.text((left - 4, top - 16), y_label, fill=(90, 98, 108))
+
+    for tick in np.linspace(0.0, 1.0, 6):
+        px = left + tick * (right - left)
+        py = bottom - tick * (bottom - top)
+        draw.line((px, bottom, px, bottom + 5), fill=(110, 118, 129), width=1)
+        draw.line((left - 5, py, left, py), fill=(110, 118, 129), width=1)
+        draw.text((px - 8, bottom + 8), f"{tick:.1f}", fill=(90, 98, 108))
+        draw.text((left - 28, py - 6), f"{tick:.1f}", fill=(90, 98, 108))
+
+    if len(xs) == 0:
+        draw.text((left + 20, top + 20), "No data", fill=(120, 120, 120))
+        return
+
+    for x, y in zip(xs, ys):
+        px = left + float(np.clip(x, 0.0, 1.0)) * (right - left)
+        py = bottom - float(np.clip(y, 0.0, 1.0)) * (bottom - top)
+        r = 4
+        draw.ellipse((px - r, py - r, px + r, py + r), fill=color, outline=(255, 255, 255))
+
+
+def create_query_eval_plots(eval_summary, output_path):
+    queries = eval_summary.get("queries", [])
+    aps = [q["ap"] for q in queries]
+    recalls = [q["det_rate"] for q in queries]
+    detected_ratios = [q["n_detected"] / max(q["n_gallery"], 1) for q in queries]
+    score_ratios = [q["n_with_score"] / max(q["n_gallery"], 1) for q in queries]
+
+    image = Image.new("RGB", (1600, 1200), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+
+    draw.text((60, 40), f"Query-wise Detection Distribution ({eval_summary['num_queries']} queries)", fill=(22, 26, 31))
+    draw.text(
+        (60, 78),
+        (
+            f"AP mean={eval_summary['ap_mean']:.3f}  std={eval_summary['ap_std']:.3f}    "
+            f"Recall mean={eval_summary['det_rate_mean']:.3f}  std={eval_summary['det_rate_std']:.3f}"
+        ),
+        fill=(92, 100, 112),
+    )
+
+    _draw_histogram(draw, aps, (60, 140, 780, 620), "AP Histogram", (58, 134, 255))
+    _draw_histogram(draw, recalls, (820, 140, 1540, 620), "Recall Histogram", (38, 166, 91))
+    _draw_scatter(draw, recalls, aps, (60, 660, 780, 1140), "AP vs Recall", (242, 99, 84))
+    _draw_histogram(draw, detected_ratios, (820, 660, 1540, 1140), "Detected Image Ratio Histogram", (240, 173, 78))
+
+    score_mean = float(np.mean(score_ratios)) if score_ratios else 0.0
+    detect_mean = float(np.mean(detected_ratios)) if detected_ratios else 0.0
+    draw.text((860, 1085), f"Detected image ratio mean: {detect_mean:.3f}", fill=(80, 88, 98))
+    draw.text((860, 1110), f"Positive score image ratio mean: {score_mean:.3f}", fill=(80, 88, 98))
+
+    image.save(output_path)
+
+
+# =====================================================================
+# 메인 실행
+# =====================================================================
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser("TBPS Evaluation with Grounding DINO")
+    parser.add_argument("--config_file", "-c", type=str, required=True)
+    parser.add_argument("--checkpoint_path", "-p", type=str, required=True)
+    parser.add_argument("--text_prompt", "-t", type=str, required=True,
+                        help="Grounding prompt, e.g. 'black pants . white shirt . a man'")
+    parser.add_argument("--dataset_root", type=str, default="/root/workplace/dataset/prw")
+    parser.add_argument("--dataset", type=str, default="PRW")
+    
+    
+    parser.add_argument("--batch_size", type=int, default=4)
+
+    parser.add_argument("--output_dir", "-o", type=str, default="outputs/tbps_results")
+    parser.add_argument("--box_threshold", type=float, default=0.3)
+    parser.add_argument("--text_threshold", type=float, default=0.25)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--save_vis", action="store_true", help="시각화 결과 저장")
+
+    parser.add_argument("--phrase_json", type=str, required=True, default='prw_tbps_phrases.json',
+                        help="path to phrase JSON (e.g. prw_tbps_phrases.json)")
+    parser.add_argument("--num_queries", type=int, default=500,
+                        help="number of queries to evaluate")
+    args = parser.parse_args()
+
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    # ===== 1. 모델 로드 =====
+    print(hue.info(hue.bold('Loading Grounding DINO model... {}!!!'.format(args.checkpoint_path))))
+
+    model = load_model(args.config_file, args.checkpoint_path, device=args.device)
+    model = model.to(args.device)
+
+    # ===== 2. PRW 갤러리 + 쿼리 데이터셋 로드 =====
+    print(hue.info(hue.bold(hue.lightgreen('Loading {} dataset...'.format(args.dataset)))))
+    gallery_set = build_dataset(root=args.dataset_root, dataset_name=args.dataset, split='gallery')
+    query_set = build_dataset(root=args.dataset_root, dataset_name=args.dataset, split='query')
+
+    gallery_annos = gallery_set.annotations
+    print(f"  Gallery: {len(gallery_annos)} images")
+    print(f"  Query:   {len(query_set.annotations)} queries")
+    print(f"  Text prompt: {args.text_prompt}")
+
+    # ===== 3. DataLoader로 갤러리 배치 추론 =====
+    print("\nRunning Grounding DINO on gallery...")
+
+
+    gallery_loader = torch.utils.data.DataLoader(
+        GalleryDataset(gallery_annos),
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=8,
+        pin_memory=True,
+        # prefetch_factor=2,
+        collate_fn=collate_fn,
+    )
+
+    import time
+    import json
+
+    # ===== 쿼리 phrase JSON 로드 =====
+    phrase_json_path = args.phrase_json
+
+    with open(phrase_json_path, "r") as f:
+        all_queries = json.load(f)
+    
+    
+
+    print(hue.info(hue.bold(hue.lightgreen('Loading query captions {}!!!'.format(phrase_json_path)))))
+
+    num_eval_queries = min(args.num_queries, len(all_queries))
+    eval_queries = all_queries[:num_eval_queries]
+    print(f"\nEvaluating {num_eval_queries} queries on {len(gallery_annos)} gallery images")
+
+    # ===== 전체 쿼리 루프 =====
+    all_query_results = []  # 쿼리별 갤러리 결과 저장
+    total_start = time.time()
+
+    for q_idx, query in enumerate(eval_queries):
+        q_start = time.time()
+        query_id = query["id"]
+        query_prompt = query["grounding_prompt"]
+        
+        print(f"\n[Query {q_idx+1}/{num_eval_queries}] ID={query_id}, prompt: {query_prompt[:]}...")
+
+        text_encode_start = time.time()
+        normalized_query_prompt, tokenized_caption, text_dict_cache = build_text_dict_cache(model, query_prompt, device=args.device)
+        text_encode_time = time.time() - text_encode_start
+        print(f"  Cached text features in {text_encode_time:.3f}s")
+
+        gallery_results = []
+
+        for batch_images, batch_names, batch_widths, batch_heights in tqdm(
+            gallery_loader, desc=f"Q{q_idx+1} gallery", leave=False
+        ):
+            batch_outputs = get_grounding_output_batch(
+                model,batch_images,normalized_query_prompt, tokenized_caption,args.box_threshold,args.text_threshold, device=args.device,text_dict_cache=text_dict_cache,)
+
+            for (boxes_filt, phrases, confs), img_name, img_w, img_h in \
+                zip(batch_outputs, batch_names, batch_widths, batch_heights):
+
+                if len(boxes_filt) == 0:
+                    gallery_results.append({
+                        "img_name": img_name,
+                        "person_boxes": np.array([]),
+                        "person_scores": np.array([]),
+                    })
+                    continue
+
+                boxes_xyxy = boxes_cxcywh_to_xyxy(boxes_filt, img_w, img_h)
+
+                person_boxes, person_confs, phrase_boxes, phrase_confs, phrase_labels = separate_person_and_phrases(boxes_xyxy, phrases, confs)
+
+                if len(person_boxes) > 0 and len(phrase_boxes) > 0:
+                    match_scores = compute_matching_score(person_boxes, phrase_boxes, phrase_confs, phrase_labels, num_total_phrases=len(phrase_labels))
+                elif len(person_boxes) > 0:
+                    match_scores = np.zeros(len(person_boxes))
+                else:
+                    match_scores = np.array([])
+                    person_boxes = np.array([])
+
+                if len(person_boxes) > 0:
+                    person_boxes_with_score = np.concatenate([person_boxes, person_confs.reshape(-1, 1)], axis=1)
+                else:
+                    person_boxes_with_score = np.array([])
+
+                gallery_results.append({
+                    "img_name": img_name,
+                    "person_boxes": person_boxes_with_score,
+                    "person_scores": match_scores,
+                })
+
+        gallery_dets = convert_gallery_results_to_dets(gallery_results)
+        det_rate, ap = eval_detection(gallery_set, gallery_dets, det_thresh=0.01)
+
+
+
+        n_detected = sum(1 for r in gallery_results if len(r["person_boxes"]) > 0)
+        n_with_score = sum(1 for r in gallery_results if len(r["person_scores"]) > 0 and r["person_scores"].max() > 0)
+
+        q_elapsed = time.time() - q_start
+        total_elapsed = time.time() - total_start
+        avg_per_query = total_elapsed / (q_idx + 1)
+        remaining = avg_per_query * (num_eval_queries - q_idx - 1)
+
+        print(f"  Detection eval: AP={ap:.2%}, Recall={det_rate:.2%}")
+        print(f"  Gallery images with person detected: {n_detected}/{len(gallery_results)}")
+        print(f"  Gallery images with score > 0:       {n_with_score}/{len(gallery_results)}")
+        print(f"  Query time: {q_elapsed/60:.1f}min | " f"Avg: {avg_per_query/60:.1f}min/query | " f"ETA: {remaining/3600:.1f}h")
+        
+        
+        ###### Evaluate Re-ID metric per query ######
+
+        reid_ap, reid_accs = evaluate_per_query(
+            gallery_results,
+            gallery_set,
+            query_set,
+            q_idx   # 중요
+        )
+
+        print(f"  Re-ID eval: mAP={reid_ap:.2%}, top1={reid_accs[0]:.2%}")
+
+
+
+        all_query_results.append({
+            "query_id": query_id,
+            "query_prompt": query_prompt,
+            "gallery_results": gallery_results,
+            "eval": {
+                "det_rate": float(det_rate),
+                "ap": float(ap),
+                "n_detected": int(n_detected),
+                "n_with_score": int(n_with_score),
+                "n_gallery": int(len(gallery_results)),
+                "query_time_sec": float(q_elapsed),
+                "text_encode_time_sec": float(text_encode_time),
+                "reid_ap": float(reid_ap),
+                "reid_top1": float(reid_accs[0]),
+            },
+        })
+
+    total_time = time.time() - total_start
+    print(f"\n{'='*60}")
+    print(f"Total: {num_eval_queries} queries in {total_time/3600:.1f}h")
+    print(f"Average: {total_time/60/num_eval_queries:.1f}min/query")
+    print(f"Full eval estimate ({len(all_queries)} queries): {total_time/num_eval_queries*len(all_queries)/3600:.1f}h")
+    print(f"{'='*60}")
+
+    print(f"\nSaving results to {args.output_dir}...")
+
+    import pickle
+    save_path = os.path.join(args.output_dir, f"all_query_results_{num_eval_queries}.pkl")
+    with open(save_path, "wb") as f:
+        pickle.dump(all_query_results, f)
+    print(f"Saved detailed per-query results to {save_path}")
+
+    eval_summary = {
+        "num_queries": int(num_eval_queries),
+        "det_rate_mean": float(np.mean([r["eval"]["det_rate"] for r in all_query_results])),
+        "det_rate_std": float(np.std([r["eval"]["det_rate"] for r in all_query_results])),
+        "ap_mean": float(np.mean([r["eval"]["ap"] for r in all_query_results])),
+        "ap_std": float(np.std([r["eval"]["ap"] for r in all_query_results])),
+        "n_detected_mean": float(np.mean([r["eval"]["n_detected"] for r in all_query_results])),
+        "n_with_score_mean": float(np.mean([r["eval"]["n_with_score"] for r in all_query_results])),
+        "reid_ap_mean": float(np.mean([r["eval"]["reid_ap"] for r in all_query_results])),
+        "reid_ap_std": float(np.std([r["eval"]["reid_ap"] for r in all_query_results])),
+        "reid_top1_mean": float(np.mean([r["eval"]["reid_top1"] for r in all_query_results])),
+        "reid_top1_std": float(np.std([r["eval"]["reid_top1"] for r in all_query_results])),
+        "queries": [
+            {
+                "query_id": r["query_id"],
+                "query_prompt": r["query_prompt"],
+                **r["eval"],
+            }
+            for r in all_query_results
+        ],
+    }
+    summary_path = os.path.join(args.output_dir, f"query_eval_summary_{num_eval_queries}.json")
+    with open(summary_path, "w") as f:
+        json.dump(eval_summary, f, indent=2)
+    print(f"Saved per-query evaluation summary to {summary_path}")
+
+    plot_path = os.path.join(args.output_dir, f"query_eval_distribution_{num_eval_queries}.png")
+    create_query_eval_plots(eval_summary, plot_path)
+    print(f"Saved per-query evaluation plot to {plot_path}")
+
+    print("\nOverall mean detection performance across queries:")
+    print(f"  Mean AP:                  {eval_summary['ap_mean']:.2%} +- {eval_summary['ap_std']:.2%}")
+    print(f"  Mean Recall(det_rate):    {eval_summary['det_rate_mean']:.2%} +- {eval_summary['det_rate_std']:.2%}")
+    print(f"  Mean detected images:     {eval_summary['n_detected_mean']:.1f}/{len(gallery_annos)}")
+    print(f"  Mean positive-score imgs: {eval_summary['n_with_score_mean']:.1f}/{len(gallery_annos)}")
+
+    print("\nOverall mean re-ID performance across queries:")
+    print(f"  Mean re-ID mAP:           {eval_summary['reid_ap_mean']:.2%} +- {eval_summary['reid_ap_std']:.2%}")
+    print(f"  Mean re-ID top1:          {eval_summary['reid_top1_mean']:.2%} +- {eval_summary['reid_top1_std']:.2%}")
+
+    print("\nDone! Each query was evaluated independently, and the per-query detection distribution has been saved.")
