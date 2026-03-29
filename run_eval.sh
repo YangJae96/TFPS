@@ -130,11 +130,10 @@ CUDA_VISIBLE_DEVICES=1 python prw_eval.py \
 CUDA_VISIBLE_DEVICES=1 python cuhk_eval.py \
   -c groundingdino/config/GroundingDINO_SwinT_OGC.py \
   -p weights/groundingdino_swint_ogc.pth \
-  -t "dummy" \
   --num_queries 3 \
   --dataset CUHK-SYSU \
   --dataset_root /root/workplace/dataset/CUHK-SYSU \
-  -o outputs/cuhksysu_3queries-exp2 \
+  -o outputs/cuhksysu_3queries-exp3 \
   --batch_size 8
 
 
@@ -143,3 +142,11 @@ CUDA_VISIBLE_DEVICES=1 python cuhk_eval.py \
 
 
   CUDA_VISIBLE_DEVICES=1 python ps_test_subset_query.py   -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth  -t "dummy" --phrase_json "cuhk_sysu_tbps_phrases.json" --num_queries 3 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o outputs/cuhksysu_3queries-600x900 --batch_size 8
+
+
+
+CUDA_VISIBLE_DEVICES=1 python cuhk_eval.py -c groundingdino/config/GroundingDINO_SwinB_cfg.py -p weights/groundingdino_swinb_cogcoor.pth --phrase_json "cuhk_sysu_tbps_phrases.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o outputs/cuhksysu-debug6-base-org-description --batch_size 8 --save_vis
+
+
+
+CUDA_VISIBLE_DEVICES=1 python cuhk_eval.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_sysu_tbps_phrases.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/ground-prompt-interval50 --batch_size 8 --save_vis

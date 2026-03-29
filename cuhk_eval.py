@@ -2,6 +2,7 @@ import argparse
 import os
 import sys
 import json
+import re
 import huepy as hue
 from datasets.build import build_dataset
 import pickle
@@ -23,7 +24,8 @@ from tqdm import tqdm
 
 from torch.cuda.amp import autocast
 
-from utils.eval_func import eval_detection, evaluate_per_query, evaluate_per_query_cuhk_g100
+from utils.eval_func import _compute_iou, eval_detection, evaluate_per_query, evaluate_per_query_cuhk_g100
+from utils.ops import nms_person_boxes
 from groundingdino.util.misc import nested_tensor_from_tensor_list as NestedTensor
 # =====================================================================
 # Grounding DINO 유틸리티 함수들
@@ -341,6 +343,158 @@ def create_query_eval_plots(eval_summary, output_path):
     image.save(output_path)
 
 
+def sanitize_filename(name):
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name))
+    return sanitized.strip("._") or "query"
+
+
+def clip_box_xyxy(box, image_size):
+    width, height = image_size
+    x1, y1, x2, y2 = [float(v) for v in box]
+    x1 = max(0, min(int(round(x1)), max(width - 1, 0)))
+    y1 = max(0, min(int(round(y1)), max(height - 1, 0)))
+    x2 = max(x1 + 1, min(int(round(x2)), width))
+    y2 = max(y1 + 1, min(int(round(y2)), height))
+    return (x1, y1, x2, y2)
+
+
+def draw_box_with_text(image, box, text, color, width=4):
+    draw = ImageDraw.Draw(image)
+    box = clip_box_xyxy(box, image.size)
+    draw.rectangle(box, outline=color, width=width)
+
+    try:
+        font = ImageFont.load_default()
+    except Exception:
+        font = None
+
+    if font is not None:
+        text_bbox = draw.textbbox((0, 0), text, font=font)
+        text_w = text_bbox[2] - text_bbox[0]
+        text_h = text_bbox[3] - text_bbox[1]
+    else:
+        text_w = max(40, 7 * len(text))
+        text_h = 14
+
+    x1, y1, _, _ = box
+    text_x = x1
+    text_y = max(0, y1 - text_h - 6)
+    bg_box = (text_x, text_y, text_x + text_w + 8, text_y + text_h + 6)
+    draw.rectangle(bg_box, fill=color)
+    draw.text((text_x + 4, text_y + 3), text, fill=(255, 255, 255), font=font)
+    return image
+
+
+def save_query_topk_visualizations(query_anno, ranked_retrievals, gallery_anno_map, query_output_dir, topk=10):
+    os.makedirs(query_output_dir, exist_ok=True)
+
+    query_image = Image.open(query_anno["img_path"]).convert("RGB")
+    query_box = query_anno["boxes"][0]
+    query_img_name = query_anno.get("img_name", os.path.basename(query_anno["img_path"]))
+
+    query_scene = query_image.copy()
+    draw_box_with_text(query_scene, query_box, f"query | {query_img_name}", (56, 132, 255))
+    query_scene.save(
+        os.path.join(
+            query_output_dir,
+            f"query_scene_{sanitize_filename(os.path.splitext(query_img_name)[0])}.jpg",
+        )
+    )
+
+    crop_box = clip_box_xyxy(query_box, query_image.size)
+    query_crop = query_image.crop(crop_box)
+    query_crop.save(os.path.join(query_output_dir, "query_crop.jpg"))
+
+    for rank, item in enumerate(ranked_retrievals[:topk], start=1):
+        img_name = item["img_name"]
+        gallery_anno = gallery_anno_map.get(img_name)
+        if gallery_anno is None:
+            continue
+
+        gallery_image = Image.open(gallery_anno["img_path"]).convert("RGB")
+        is_tp = bool(item["label"])
+        pred_color = (46, 184, 92) if is_tp else (231, 76, 60)
+        pred_text = f"rank {rank} | {'TP' if is_tp else 'FP'} | score {item['match_score']:.3f}"
+        draw_box_with_text(gallery_image, item["det_box"], pred_text, pred_color)
+
+        if item["gt_box"] is not None:
+            draw_box_with_text(gallery_image, item["gt_box"], "gt", (52, 73, 94), width=3)
+
+        base_name = os.path.splitext(os.path.basename(img_name))[0]
+        score_name = sanitize_filename(f"{item['match_score']:.3f}")
+        output_name = (
+            f"rank_{rank:03d}_{'tp' if is_tp else 'fp'}_score_{score_name}_"
+            f"{sanitize_filename(base_name)}.jpg"
+        )
+        gallery_image.save(os.path.join(query_output_dir, output_name))
+
+
+def save_gt_positive_visualizations(gallery_results, gallery_list, gallery_anno_map, query_output_dir):
+    os.makedirs(query_output_dir, exist_ok=True)
+
+    name2res = {r["img_name"]: r for r in gallery_results}
+
+    for pos_idx, item in enumerate(gallery_list, start=1):
+        img_name = item[0][0]
+        gt = item[1][0]
+        if gt.size == 0:
+            continue
+
+        gallery_anno = gallery_anno_map.get(img_name)
+        if gallery_anno is None:
+            continue
+
+        gt = gt.astype(np.float32)
+        gt[2:] += gt[:2]
+
+        gallery_image = Image.open(gallery_anno["img_path"]).convert("RGB")
+        draw_box_with_text(gallery_image, gt, "gt positive", (41, 128, 185), width=4)
+
+        result = name2res.get(img_name)
+        status = "no_det"
+        best_score = None
+
+        if result is not None and len(result["person_boxes"]) > 0:
+            det_boxes = np.asarray(result["person_boxes"][:, :4], dtype=np.float32)
+            det_scores = np.asarray(result["person_scores"], dtype=np.float32)
+
+            ious = np.asarray([_compute_iou(det_box, gt) for det_box in det_boxes], dtype=np.float32)
+            matched_inds = np.where(ious >= 0.5)[0]
+
+            if len(matched_inds) > 0:
+                best_match_idx = matched_inds[np.argmax(det_scores[matched_inds])]
+                best_score = float(det_scores[best_match_idx])
+                best_iou = float(ious[best_match_idx])
+                status = "matched"
+                draw_box_with_text(
+                    gallery_image,
+                    det_boxes[best_match_idx],
+                    f"matched score {best_score:.3f} | IoU {best_iou:.2f}",
+                    (46, 184, 92),
+                    width=4,
+                )
+            else:
+                best_idx = int(np.argmax(det_scores))
+                best_score = float(det_scores[best_idx])
+                best_iou = float(ious[best_idx])
+                status = "no_match"
+                draw_box_with_text(
+                    gallery_image,
+                    det_boxes[best_idx],
+                    f"best pred {best_score:.3f} | IoU {best_iou:.2f}",
+                    (231, 76, 60),
+                    width=4,
+                )
+
+        base_name = os.path.splitext(os.path.basename(img_name))[0]
+        score_text = "none" if best_score is None else f"{best_score:.3f}"
+        output_name = (
+            f"positive_{pos_idx:03d}_{status}_score_{sanitize_filename(score_text)}_"
+            f"{sanitize_filename(base_name)}.jpg"
+        )
+        gallery_image.save(os.path.join(query_output_dir, output_name))
+
+
 # =====================================================================
 # 메인 실행
 # =====================================================================
@@ -349,8 +503,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser("TBPS Evaluation with Grounding DINO")
     parser.add_argument("--config_file", "-c", type=str, required=True)
     parser.add_argument("--checkpoint_path", "-p", type=str, required=True)
-    parser.add_argument("--text_prompt", "-t", type=str, required=True,
-                        help="Grounding prompt, e.g. 'black pants . white shirt . a man'")
     parser.add_argument("--dataset_root", type=str, default="/root/workplace/dataset/prw")
     parser.add_argument("--dataset", type=str, default="PRW")
     
@@ -383,9 +535,9 @@ if __name__ == "__main__":
     query_set = build_dataset(root=args.dataset_root, dataset_name=args.dataset, split='query')
 
     gallery_annos = gallery_set.annotations
+    gallery_anno_map = {anno["img_name"]: anno for anno in gallery_annos}
     print(f"  Gallery: {len(gallery_annos)} images")
     print(f"  Query:   {len(query_set.annotations)} queries")
-    print(f"  Text prompt: {args.text_prompt}")
 
     # ===== 3. DataLoader로 갤러리 배치 추론 =====
     print("\nRunning Grounding DINO on gallery...")
@@ -401,8 +553,6 @@ if __name__ == "__main__":
         collate_fn=collate_fn,
     )
 
-    import time
-    import json
 
     # ===== 쿼리 phrase JSON 로드 =====
     phrase_json_path = args.phrase_json
@@ -427,13 +577,27 @@ if __name__ == "__main__":
     all_query_results = []  # 쿼리별 갤러리 결과 저장
     total_start = time.time()
 
-    for q_idx, query in enumerate(eval_queries):
-        q_start = time.time()
+    for q_idx in range(num_eval_queries):
 
+        if q_idx%50!=0:
+            continue
+        # if q_idx!=80:
+        #     continue
+        q_start = time.time()
+        proto_query = protoc["Query"][q_idx]
+        proto_img = proto_query["imname"][0,0][0]
+
+        # 🔥 query_set에서 matching 찾기
+        query_anno = next(
+            q for q in query_set.annotations
+            if q["img_name"] == proto_img
+        )
+
+        query = next(q for q in all_queries if q["pic_path"] == proto_img)
 
         query_id = query["id"]
         query_prompt = query["grounding_prompt"]
-        
+        # query_prompt = query["descriptions"][0]  # desc1 기준
         print(f"\n[Query {q_idx+1}/{num_eval_queries}] ID={query_id}, prompt: {query_prompt[:]}...")
 
         text_encode_start = time.time()
@@ -446,12 +610,8 @@ if __name__ == "__main__":
         gallery_list = protoc["Gallery"][q_idx].squeeze()
         gallery_img_names = [item[0][0] for item in gallery_list]
 
-        # subset annotation 필터링
-        # subset_annos = [anno for anno in gallery_annos if anno["img_name"] in gallery_img_names]
-
         # G100 순서 유지하면서 subset 만들기
-        name2anno = {anno["img_name"]: anno for anno in gallery_annos}
-        subset_annos = [name2anno[name] for name in gallery_img_names if name in name2anno]
+        subset_annos = [gallery_anno_map[name] for name in gallery_img_names if name in gallery_anno_map]
 
         subset_dataset = SubsetGalleryDataset(subset_annos)
 
@@ -495,12 +655,21 @@ if __name__ == "__main__":
 
                 person_boxes, person_confs, phrase_boxes, phrase_confs, phrase_labels = \
                     separate_person_and_phrases(boxes_xyxy, phrases, confs)
+                
+                # ★ NMS 추가
+                if len(person_boxes) > 0:
+                    person_boxes, person_confs, _ = nms_person_boxes(
+                        person_boxes, person_confs, iou_threshold=0.5
+                    )
 
+
+                num_query_phrases = len(query["merged_phrases"])
+                # num_query_phrases = len(query["phrases_per_desc"][0])
                 if len(person_boxes) > 0 and len(phrase_boxes) > 0:
                     match_scores = compute_matching_score(
                         person_boxes, phrase_boxes,
                         phrase_confs, phrase_labels,
-                        num_total_phrases=len(phrase_labels)
+                        num_total_phrases=num_query_phrases
                     )
                 elif len(person_boxes) > 0:
                     match_scores = np.zeros(len(person_boxes))
@@ -543,13 +712,33 @@ if __name__ == "__main__":
         
         ###### Evaluate Re-ID metric per query ######
 
-        reid_ap, reid_accs = evaluate_per_query_cuhk_g100(
+        reid_ap, reid_accs, ranked_retrievals = evaluate_per_query_cuhk_g100(
             gallery_results,
             protoc,
-            q_idx
+            q_idx,
+            return_details=True,
         )
 
         print(f"  Re-ID eval: mAP={reid_ap:.2%}, top1={reid_accs[0]:.2%}")
+
+        if args.save_vis:
+            query_output_dir = os.path.join(
+                args.output_dir,
+                f"query_{q_idx+1:04d}_{sanitize_filename(query_id)}",
+            )
+            save_query_topk_visualizations(
+                query_anno,
+                ranked_retrievals,
+                gallery_anno_map,
+                query_output_dir,
+                topk=5,
+            )
+            save_gt_positive_visualizations(
+                gallery_results,
+                gallery_list,
+                gallery_anno_map,
+                query_output_dir,
+            )
 
 
 
