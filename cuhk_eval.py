@@ -25,7 +25,7 @@ from tqdm import tqdm
 from torch.cuda.amp import autocast
 
 from utils.eval_func import _compute_iou, eval_detection, evaluate_per_query, evaluate_per_query_cuhk_g100
-from utils.ops import nms_person_boxes
+from utils.ops import nms_person_boxes, compute_matching_score_advanced
 from groundingdino.util.misc import nested_tensor_from_tensor_list as NestedTensor
 # =====================================================================
 # Grounding DINO 유틸리티 함수들
@@ -50,7 +50,7 @@ class GalleryDataset(torch.utils.data.Dataset):
     def __init__(self, annotations):
         self.annotations = annotations
         self.transform = T.Compose([
-            T.RandomResize([600], max_size=900),
+            T.RandomResize([800], max_size=1333),
             T.ToTensor(),
             T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
         ])
@@ -201,6 +201,32 @@ def compute_matching_score(person_boxes, phrase_boxes, phrase_confs, phrase_labe
         # 전체 phrase 개수로 나눠서 정규화 (0~1 범위)
         scores[i] = matched_conf_sum / num_total_phrases if num_total_phrases > 0 else 0.0
     
+    return scores
+
+def compute_matching_score_fixed(person_boxes, phrase_boxes, phrase_confs, phrase_labels, phrases):
+
+    scores = np.zeros(len(person_boxes))
+
+    for i, p_box in enumerate(person_boxes):
+        per_phrase_scores = []
+
+        for phrase in phrases:
+            max_conf = 0.0
+
+            for j, a_box in enumerate(phrase_boxes):
+                if phrase_labels[j] != phrase:
+                    continue
+
+                cx = (a_box[0] + a_box[2]) / 2
+                cy = (a_box[1] + a_box[3]) / 2
+
+                if p_box[0] <= cx <= p_box[2] and p_box[1] <= cy <= p_box[3]:
+                    max_conf = max(max_conf, phrase_confs[j])
+
+            per_phrase_scores.append(max_conf)
+
+        scores[i] = np.mean(per_phrase_scores) if len(per_phrase_scores) > 0 else 0.0
+
     return scores
 
 
@@ -385,8 +411,226 @@ def draw_box_with_text(image, box, text, color, width=4):
     return image
 
 
-def save_query_topk_visualizations(query_anno, ranked_retrievals, gallery_anno_map, query_output_dir, topk=10):
+def draw_phrase_boxes(image, phrase_boxes, phrase_confs, phrase_labels, color=(243, 156, 18)):
+    if phrase_boxes is None or len(phrase_boxes) == 0:
+        return image
+
+    for box, conf, label in zip(phrase_boxes, phrase_confs, phrase_labels):
+        phrase_label = str(label).strip() if label is not None else "phrase"
+        if not phrase_label:
+            phrase_label = "phrase"
+        if len(phrase_label) > 36:
+            phrase_label = phrase_label[:33] + "..."
+        draw_box_with_text(image, box, f"{phrase_label} | {float(conf):.3f}", color, width=2)
+    return image
+
+
+def normalize_phrase_text(text):
+    return " ".join(str(text).lower().strip().rstrip(".").split())
+
+
+def extract_expected_phrases(query_prompt):
+    normalized = normalize_caption(query_prompt)
+    return [part.strip() for part in normalized.split(".") if part.strip()]
+
+
+def get_raw_phrase_data(item_or_result):
+    return (
+        np.asarray(item_or_result.get("raw_phrase_boxes", item_or_result.get("phrase_boxes", np.empty((0, 4)))), dtype=np.float32),
+        np.asarray(item_or_result.get("raw_phrase_confs", item_or_result.get("phrase_confs", np.empty((0,)))), dtype=np.float32),
+        list(item_or_result.get("raw_phrase_labels", item_or_result.get("phrase_labels", []))),
+    )
+
+
+def collect_phrase_details(expected_phrases, phrase_boxes, phrase_confs, phrase_labels, gt_box=None):
+    normalized_labels = [normalize_phrase_text(label) for label in phrase_labels]
+    details = []
+
+    for phrase in expected_phrases:
+        normalized_phrase = normalize_phrase_text(phrase)
+        matched_inds = [idx for idx, label in enumerate(normalized_labels) if label == normalized_phrase]
+
+        if matched_inds:
+            best_idx = max(matched_inds, key=lambda idx: float(phrase_confs[idx]))
+            box = np.asarray(phrase_boxes[best_idx], dtype=np.float32)
+            conf = float(phrase_confs[best_idx])
+            gt_iou = 0.0 if gt_box is None else float(_compute_iou(box, gt_box))
+            details.append({
+                "phrase": phrase,
+                "conf": conf,
+                "box": box,
+                "gt_iou": gt_iou,
+            })
+        else:
+            details.append({
+                "phrase": phrase,
+                "conf": 0.0,
+                "box": None,
+                "gt_iou": 0.0,
+            })
+
+    return details
+
+
+def build_phrase_conf_suffix(expected_phrases, phrase_details, max_len=120):
+    parts = []
+    for phrase, detail in zip(expected_phrases, phrase_details):
+        phrase_name = sanitize_filename(normalize_phrase_text(phrase).replace(" ", "-"))[:12] or "phrase"
+        parts.append(f"{phrase_name}-{detail['conf']:.3f}")
+
+    if not parts:
+        return "phr_none"
+
+    suffix = "phr_" + "__".join(parts)
+    return sanitize_filename(suffix)[:max_len]
+
+
+def format_box(box):
+    if box is None:
+        return "None"
+    return "[" + ", ".join(f"{float(v):.1f}" for v in box) + "]"
+
+
+def build_rank_output_name(rank, is_tp, match_score, img_name, phrase_suffix):
+    base_name = os.path.splitext(os.path.basename(img_name))[0]
+    score_name = sanitize_filename(f"{match_score:.3f}")
+    return (
+        f"rank_{rank:03d}_{'tp' if is_tp else 'fp'}_score_{score_name}_"
+        f"{sanitize_filename(base_name)}_{phrase_suffix}.jpg"
+    )
+
+
+def save_phrase_crops(image, item_stem, phrase_boxes, phrase_confs, phrase_labels, query_output_dir):
+    if phrase_boxes is None or len(phrase_boxes) == 0:
+        return
+
+    crop_dir = os.path.join(query_output_dir, "phrase_crops")
+    os.makedirs(crop_dir, exist_ok=True)
+    prefix_match = re.match(r"^(.*?_score_[0-9.]+)", item_stem)
+    item_prefix = prefix_match.group(1) if prefix_match is not None else item_stem
+
+    for idx, (box, conf, label) in enumerate(zip(phrase_boxes, phrase_confs, phrase_labels), start=1):
+        crop_box = clip_box_xyxy(box, image.size)
+        if crop_box[2] <= crop_box[0] or crop_box[3] <= crop_box[1]:
+            continue
+
+        phrase_label = sanitize_filename(normalize_phrase_text(label).replace(" ", "-"))[:20] or "phrase"
+        conf_name = sanitize_filename(f"{float(conf):.3f}")
+        crop = image.crop(crop_box)
+        crop_name = f"{item_prefix}_{phrase_label}-{conf_name}.jpg"
+        crop.save(os.path.join(crop_dir, crop_name))
+
+
+def append_log_entry(log_lines, header, item_name, expected_phrases, phrase_details, det_box=None, gt_box=None):
+    detected_count = sum(1 for detail in phrase_details if detail["conf"] > 0)
+    total_count = len(expected_phrases)
+    det_gt_iou = 0.0 if det_box is None or gt_box is None else float(_compute_iou(det_box, gt_box))
+
+    log_lines.append(header)
+    log_lines.append(f"item: {item_name}")
+    log_lines.append(f"expected_phrases_detected: {detected_count}/{total_count}")
+    log_lines.append(f"det_box: {format_box(det_box)}")
+    log_lines.append(f"gt_box: {format_box(gt_box)}")
+    log_lines.append(f"det_vs_gt_iou: {det_gt_iou:.3f}")
+
+    for detail in phrase_details:
+        phrase_box = detail["box"]
+        phrase_det_iou = 0.0 if phrase_box is None or det_box is None else float(_compute_iou(phrase_box, det_box))
+        log_lines.append(
+            f"  phrase='{detail['phrase']}' conf={detail['conf']:.3f} phrase_box={format_box(phrase_box)} "
+            f"phrase_vs_det_iou={phrase_det_iou:.3f} phrase_vs_gt_iou={detail['gt_iou']:.3f}"
+        )
+
+    log_lines.append("")
+
+
+def save_query_log(query_anno, query_prompt, ranked_retrievals, gallery_list, gallery_results, query_output_dir):
+    expected_phrases = extract_expected_phrases(query_prompt)
+    name2res = {r["img_name"]: r for r in gallery_results}
+    positive_gt_map = {}
+    for item in gallery_list:
+        img_name = item[0][0]
+        gt = item[1][0]
+        if gt.size == 0:
+            continue
+        gt = gt.astype(np.float32)
+        gt[2:] += gt[:2]
+        positive_gt_map[img_name] = gt
+
+    log_lines = []
+    log_lines.append(f"query_img: {query_anno.get('img_name', os.path.basename(query_anno['img_path']))}")
+    log_lines.append(f"query_prompt: {query_prompt}")
+    log_lines.append(f"expected_phrases ({len(expected_phrases)}): {expected_phrases}")
+    log_lines.append(f"num_ranked_retrievals: {len(ranked_retrievals)}")
+    log_lines.append(f"num_gt_positives: {len(positive_gt_map)}")
+    log_lines.append("")
+    log_lines.append("[Ranked Retrievals]")
+
+    for rank, item in enumerate(ranked_retrievals, start=1):
+        raw_phrase_boxes, raw_phrase_confs, raw_phrase_labels = get_raw_phrase_data(item)
+        phrase_details = collect_phrase_details(
+            expected_phrases,
+            raw_phrase_boxes,
+            raw_phrase_confs,
+            raw_phrase_labels,
+            gt_box=item.get("gt_box"),
+        )
+        phrase_suffix = build_phrase_conf_suffix(expected_phrases, phrase_details)
+        item_name = build_rank_output_name(rank, bool(item["label"]), item["match_score"], item["img_name"], phrase_suffix)
+        header = (
+            f"rank={rank:03d} status={'TP' if item['label'] else 'FP'} match_score={float(item['match_score']):.3f} "
+            f"det_score={float(item.get('det_score', 0.0)):.3f} img={item['img_name']} gt_positive={item['gt_box'] is not None}"
+        )
+        append_log_entry(log_lines, header, item_name, expected_phrases, phrase_details, item.get("det_box"), item.get("gt_box"))
+
+    log_lines.append("[GT Positives]")
+    for pos_idx, item in enumerate(gallery_list, start=1):
+        img_name = item[0][0]
+        gt = item[1][0]
+        if gt.size == 0:
+            continue
+
+        gt = gt.astype(np.float32)
+        gt[2:] += gt[:2]
+        result = name2res.get(img_name, None)
+        det_box = None
+        best_score = 0.0
+        status = "no_det"
+
+        raw_phrase_boxes = np.empty((0, 4), dtype=np.float32)
+        raw_phrase_confs = np.empty((0,), dtype=np.float32)
+        raw_phrase_labels = []
+        if result is not None:
+            raw_phrase_boxes, raw_phrase_confs, raw_phrase_labels = get_raw_phrase_data(result)
+
+            if len(result["person_boxes"]) > 0:
+                det_boxes = np.asarray(result["person_boxes"][:, :4], dtype=np.float32)
+                det_scores = np.asarray(result["person_scores"], dtype=np.float32)
+                ious = np.asarray([_compute_iou(det_box_i, gt) for det_box_i in det_boxes], dtype=np.float32)
+                matched_inds = np.where(ious >= 0.5)[0]
+
+                if len(matched_inds) > 0:
+                    best_idx = matched_inds[np.argmax(det_scores[matched_inds])]
+                    status = "matched"
+                else:
+                    best_idx = int(np.argmax(det_scores))
+                    status = "no_match"
+
+                det_box = det_boxes[best_idx]
+                best_score = float(det_scores[best_idx])
+
+        phrase_details = collect_phrase_details(expected_phrases, raw_phrase_boxes, raw_phrase_confs, raw_phrase_labels, gt_box=gt)
+        item_name = f"positive_{pos_idx:03d}_{status}_score_{best_score:.3f}_{sanitize_filename(os.path.splitext(os.path.basename(img_name))[0])}.jpg"
+        header = f"positive_idx={pos_idx:03d} status={status} match_score={best_score:.3f} img={img_name}"
+        append_log_entry(log_lines, header, item_name, expected_phrases, phrase_details, det_box, gt)
+
+    with open(os.path.join(query_output_dir, "log.txt"), "w") as f:
+        f.write("\n".join(log_lines))
+
+
+def save_query_topk_visualizations(query_anno, query_prompt, ranked_retrievals, gallery_anno_map, query_output_dir, topk=10, save_phrase_crops_flag=False):
     os.makedirs(query_output_dir, exist_ok=True)
+    expected_phrases = extract_expected_phrases(query_prompt)
 
     query_image = Image.open(query_anno["img_path"]).convert("RGB")
     query_box = query_anno["boxes"][0]
@@ -412,6 +656,10 @@ def save_query_topk_visualizations(query_anno, ranked_retrievals, gallery_anno_m
             continue
 
         gallery_image = Image.open(gallery_anno["img_path"]).convert("RGB")
+        draw_phrase_boxes(
+            gallery_image,
+            *get_raw_phrase_data(item),
+        )
         is_tp = bool(item["label"])
         pred_color = (46, 184, 92) if is_tp else (231, 76, 60)
         pred_text = f"rank {rank} | {'TP' if is_tp else 'FP'} | score {item['match_score']:.3f}"
@@ -420,16 +668,30 @@ def save_query_topk_visualizations(query_anno, ranked_retrievals, gallery_anno_m
         if item["gt_box"] is not None:
             draw_box_with_text(gallery_image, item["gt_box"], "gt", (52, 73, 94), width=3)
 
-        base_name = os.path.splitext(os.path.basename(img_name))[0]
-        score_name = sanitize_filename(f"{item['match_score']:.3f}")
-        output_name = (
-            f"rank_{rank:03d}_{'tp' if is_tp else 'fp'}_score_{score_name}_"
-            f"{sanitize_filename(base_name)}.jpg"
+        raw_phrase_boxes, raw_phrase_confs, raw_phrase_labels = get_raw_phrase_data(item)
+        phrase_details = collect_phrase_details(
+            expected_phrases,
+            raw_phrase_boxes,
+            raw_phrase_confs,
+            raw_phrase_labels,
+            gt_box=item.get("gt_box"),
         )
+        phrase_suffix = build_phrase_conf_suffix(expected_phrases, phrase_details)
+        output_name = build_rank_output_name(rank, is_tp, item["match_score"], img_name, phrase_suffix)
         gallery_image.save(os.path.join(query_output_dir, output_name))
 
+        if save_phrase_crops_flag:
+            save_phrase_crops(
+                Image.open(gallery_anno["img_path"]).convert("RGB"),
+                os.path.splitext(output_name)[0],
+                raw_phrase_boxes,
+                raw_phrase_confs,
+                raw_phrase_labels,
+                query_output_dir,
+            )
 
-def save_gt_positive_visualizations(gallery_results, gallery_list, gallery_anno_map, query_output_dir):
+
+def save_gt_positive_visualizations(gallery_results, gallery_list, gallery_anno_map, query_output_dir, save_phrase_crops_flag=False):
     os.makedirs(query_output_dir, exist_ok=True)
 
     name2res = {r["img_name"]: r for r in gallery_results}
@@ -453,6 +715,12 @@ def save_gt_positive_visualizations(gallery_results, gallery_list, gallery_anno_
         result = name2res.get(img_name)
         status = "no_det"
         best_score = None
+
+        if result is not None:
+            draw_phrase_boxes(
+                gallery_image,
+                *get_raw_phrase_data(result),
+            )
 
         if result is not None and len(result["person_boxes"]) > 0:
             det_boxes = np.asarray(result["person_boxes"][:, :4], dtype=np.float32)
@@ -494,6 +762,17 @@ def save_gt_positive_visualizations(gallery_results, gallery_list, gallery_anno_
         )
         gallery_image.save(os.path.join(query_output_dir, output_name))
 
+        if save_phrase_crops_flag and result is not None:
+            raw_phrase_boxes, raw_phrase_confs, raw_phrase_labels = get_raw_phrase_data(result)
+            save_phrase_crops(
+                Image.open(gallery_anno["img_path"]).convert("RGB"),
+                os.path.splitext(output_name)[0],
+                raw_phrase_boxes,
+                raw_phrase_confs,
+                raw_phrase_labels,
+                query_output_dir,
+            )
+
 
 # =====================================================================
 # 메인 실행
@@ -514,6 +793,7 @@ if __name__ == "__main__":
     parser.add_argument("--text_threshold", type=float, default=0.25)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--save_vis", action="store_true", help="시각화 결과 저장")
+    parser.add_argument("--save_phrase_crops", action="store_true", help="phrase bbox crop 추가 저장")
 
     parser.add_argument("--phrase_json", type=str,default='cuhk_sysu_tbps_phrases.json',
                         help="path to phrase JSON (e.g. prw_tbps_phrases.json)")
@@ -577,26 +857,83 @@ if __name__ == "__main__":
     all_query_results = []  # 쿼리별 갤러리 결과 저장
     total_start = time.time()
 
-    for q_idx in range(num_eval_queries):
 
-        if q_idx%50!=0:
-            continue
-        # if q_idx!=80:
-        #     continue
-        q_start = time.time()
+    ##### 디버깅 코드 — 루프 시작 전에 추가
+    print("=== JSON pic_paths (first 10) ===")
+    for q in all_queries[:10]:
+        print(f"  {q['pic_path']}")
+
+    print("\n=== Protocol query names (first 10) ===")
+    for q_idx in range(10):
+        proto_img = protoc["Query"][q_idx]["imname"][0,0][0]
+        print(f"  {proto_img}")
+
+    # 매칭 확인
+    json_pics = set(q["pic_path"] for q in all_queries)
+    proto_pics = set(protoc["Query"][i]["imname"][0,0][0] for i in range(len(protoc["Query"])))
+    overlap = json_pics & proto_pics
+    print(f"\nJSON: {len(json_pics)}개, Protocol: {len(proto_pics)}개, 겹치는 것: {len(overlap)}개")
+    # exit
+
+
+    # for q_idx in range(num_eval_queries):
+
+    #     # if q_idx%50!=0:
+    #     #     continue
+    #     # if q_idx!=80:
+    #     #     continue
+    #     q_start = time.time()
+    #     proto_query = protoc["Query"][q_idx]
+    #     proto_img = proto_query["imname"][0,0][0]
+
+    #     # 🔥 query_set에서 matching 찾기
+    #     query_anno = next(
+    #         q for q in query_set.annotations
+    #         if q["img_name"] == proto_img
+    #     )
+
+    # ===== 수정 코드 =====
+    json_pic_map = {q["pic_path"]: q for q in all_queries}  # ← 추가
+    print(f"\nEvaluating up to {len(json_pic_map)} queries on {len(gallery_annos)} gallery images")
+
+    evaluated_count = 0
+
+    for q_idx in range(len(protoc["Query"])):  # ← 프로토콜 전체 순회
         proto_query = protoc["Query"][q_idx]
         proto_img = proto_query["imname"][0,0][0]
 
-        # 🔥 query_set에서 matching 찾기
+        # JSON에 없으면 스킵 (빠름, GD 안 돌림)
+        if proto_img not in json_pic_map:
+            continue
+        
+        query = json_pic_map[proto_img]  # ← dict로 O(1) 검색
+        evaluated_count += 1
+
+        q_start = time.time()
+
         query_anno = next(
             q for q in query_set.annotations
             if q["img_name"] == proto_img
         )
 
-        query = next(q for q in all_queries if q["pic_path"] == proto_img)
+        # if (q_idx+1)!=2597:
+        #     continue
+
+        # query = next(q for q in all_queries if q["pic_path"] == proto_img)
+
+
+        # 수정: 없으면 스킵
+        query_match = [q for q in all_queries if q["pic_path"] == proto_img]
+        if not query_match:
+            print(f"  [SKIP] {proto_img} not in phrase JSON")
+            continue
+        query = query_match[0]
 
         query_id = query["id"]
-        query_prompt = query["grounding_prompt"]
+        # query_prompt = query["grounding_prompt"]
+
+        query_prompt = query["grounding_prompt_desc1"]
+        
         # query_prompt = query["descriptions"][0]  # desc1 기준
         print(f"\n[Query {q_idx+1}/{num_eval_queries}] ID={query_id}, prompt: {query_prompt[:]}...")
 
@@ -648,6 +985,12 @@ if __name__ == "__main__":
                         "img_name": img_name,
                         "person_boxes": np.array([]),
                         "person_scores": np.array([]),
+                        "phrase_boxes": np.empty((0, 4), dtype=np.float32),
+                        "phrase_confs": np.empty((0,), dtype=np.float32),
+                        "phrase_labels": [],
+                        "raw_phrase_boxes": np.empty((0, 4), dtype=np.float32),
+                        "raw_phrase_confs": np.empty((0,), dtype=np.float32),
+                        "raw_phrase_labels": [],
                     })
                     continue
 
@@ -666,11 +1009,16 @@ if __name__ == "__main__":
                 num_query_phrases = len(query["merged_phrases"])
                 # num_query_phrases = len(query["phrases_per_desc"][0])
                 if len(person_boxes) > 0 and len(phrase_boxes) > 0:
-                    match_scores = compute_matching_score(
-                        person_boxes, phrase_boxes,
-                        phrase_confs, phrase_labels,
-                        num_total_phrases=num_query_phrases
-                    )
+                    # match_scores = compute_matching_score(
+                    #     person_boxes, phrase_boxes,
+                    #     phrase_confs, phrase_labels,
+                    #     num_total_phrases=num_query_phrases
+                    # )
+
+                    match_scores = compute_matching_score_fixed(person_boxes, phrase_boxes, phrase_confs, phrase_labels, phrases)
+
+                    # match_scores = compute_matching_score_advanced(person_boxes, phrase_boxes, phrase_confs, phrase_labels, phrases)
+
                 elif len(person_boxes) > 0:
                     match_scores = np.zeros(len(person_boxes))
                 else:
@@ -688,6 +1036,12 @@ if __name__ == "__main__":
                     "img_name": img_name,
                     "person_boxes": person_boxes_with_score,
                     "person_scores": match_scores,
+                    "phrase_boxes": np.asarray(phrase_boxes, dtype=np.float32),
+                    "phrase_confs": np.asarray(phrase_confs, dtype=np.float32),
+                    "phrase_labels": list(phrase_labels),
+                    "raw_phrase_boxes": np.asarray(boxes_xyxy, dtype=np.float32),
+                    "raw_phrase_confs": np.asarray(confs, dtype=np.float32),
+                    "raw_phrase_labels": list(phrases),
                 })
 
         gallery_dets = convert_gallery_results_to_dets(gallery_results)
@@ -728,15 +1082,26 @@ if __name__ == "__main__":
             )
             save_query_topk_visualizations(
                 query_anno,
+                query_prompt,
                 ranked_retrievals,
                 gallery_anno_map,
                 query_output_dir,
-                topk=5,
+                topk=10,
+                save_phrase_crops_flag=args.save_phrase_crops,
             )
             save_gt_positive_visualizations(
                 gallery_results,
                 gallery_list,
                 gallery_anno_map,
+                query_output_dir,
+                save_phrase_crops_flag=args.save_phrase_crops,
+            )
+            save_query_log(
+                query_anno,
+                query_prompt,
+                ranked_retrievals,
+                gallery_list,
+                gallery_results,
                 query_output_dir,
             )
 
