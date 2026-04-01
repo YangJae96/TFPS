@@ -16,7 +16,7 @@ import open_clip
 from PIL import Image
 
 COLORS = [
-    "red", "blue", "black", "white", "grey", "brown",
+    "red", "blue", "black", "white", "gray", "brown",
     "green", "yellow", "pink", "purple", "orange",
     "beige", "navy", "khaki", "maroon"
 ]

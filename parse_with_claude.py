@@ -1,16 +1,10 @@
 """
 Claude API를 사용하여 TBPS description에서 clothing/accessory phrase를 추출하는 스크립트.
-원본 TBPS 라벨 파일(CUHK-SYSU-TBPS_test, PRW-TBPS_test)을 직접 입력으로 받습니다.
+색상은 CLIP GT로 분리 저장, GD 입력용 no-color prompt 생성.
 
 Usage:
-    # 먼저 50개만 테스트 (~2분)
-    python extract_phrases_llm.py -i CUHK-SYSU-TBPS_test -o cuhk_phrases_llm.json -n 50
-
-    # 전체 실행 (~1.5시간)
-    python extract_phrases_llm.py -i CUHK-SYSU-TBPS_test -o cuhk_phrases_llm.json
-
-    # PRW도 동일
-    python extract_phrases_llm.py -i PRW-TBPS_test -o prw_phrases_llm.json
+    python parse_with_claude.py -i .asset/CUHK-SYSU-TBPS_test -o cuhk_phrases_llm-color-seperate100.json -n 100
+    python parse_with_claude.py -i .asset/CUHK-SYSU-TBPS_test -o cuhk_phrases_llm.json
 """
 
 import json
@@ -19,34 +13,50 @@ import time
 import anthropic
 
 PROMPT_TEMPLATE = """Extract clothing and accessory phrases from this person description.
+For each item, separate the item name (without color) and its colors.
 
 Rules:
-- Each phrase MUST include color if mentioned (e.g., "white long-sleeved shirt", NOT "sleeved shirt")
-- Keep modifiers like "long", "short", "striped", "sleeveless" attached to the item
+- Remove ALL color words from item name (e.g., "black pants" → item="pants", colors=["black"])
+- Multi-color items: list all colors (e.g., "blue and black shirt" → colors=["blue", "black"])
+- Keep modifiers like "long", "short", "striped", "sleeveless", "collared" in item name
 - Include accessories: bag, backpack, glasses, watch, hat, umbrella, etc.
+- If no color mentioned, set colors to []
 - Do NOT include hair, body shape, age, or actions
 - Return ONLY a JSON list, nothing else. No markdown, no explanation.
 
 Description: "{desc}"
 
-Example:
-Input: "The woman is wearing a collared, white long-sleeved shirt tucked into a long gray skirt."
-Output: ["white long-sleeved shirt", "long gray skirt"]
+Examples:
+Input: "The man is wearing a blue and black short sleeved shirt and black pants with white sneakers."
+Output: [
+  {{"item": "short sleeved shirt", "colors": ["blue", "black"]}},
+  {{"item": "pants", "colors": ["black"]}},
+  {{"item": "sneakers", "colors": ["white"]}}
+]
 
-Input: "A man is wearing a blue and black striped shirt with white sneakers and carrying a backpack"
-Output: ["blue and black striped shirt", "white sneakers", "backpack"]
+Input: "A woman in a white long-sleeved shirt tucked into a long gray skirt carrying a backpack."
+Output: [
+  {{"item": "long-sleeved shirt", "colors": ["white"]}},
+  {{"item": "long skirt", "colors": ["gray"]}},
+  {{"item": "backpack", "colors": []}}
+]
 
-Input: "The girl is wearing a blue skirt and striped shirt and work boots. She has long hair and carries a large blue bag."
-Output: ["striped shirt", "blue skirt", "work boots", "large blue bag"]"""
+Input: "A man is wearing a blue and black striped shirt with a white collar and white sneakers."
+Output: [
+  {{"item": "striped shirt", "colors": ["blue", "black"]}},
+  {{"item": "sneakers", "colors": ["white"]}}
+]"""
+
+
 
 
 def extract_phrases(client, description, max_retries=3):
-    """Claude API로 description에서 phrase 추출"""
+    """Claude API로 description에서 item/color 분리 추출"""
     for attempt in range(max_retries):
         try:
             response = client.messages.create(
                 model="claude-sonnet-4-20250514",
-                max_tokens=200,
+                max_tokens=300,
                 messages=[{
                     "role": "user",
                     "content": PROMPT_TEMPLATE.format(desc=description)
@@ -54,50 +64,50 @@ def extract_phrases(client, description, max_retries=3):
             )
             text = response.content[0].text.strip()
             text = text.replace("```json", "").replace("```", "").strip()
-            phrases = json.loads(text)
-            return phrases
-        except json.JSONDecodeError as e:
-            print(f"    JSON parse error (attempt {attempt+1}): {e}")
-            print(f"    Raw response: {text[:100]}")
+            parsed = json.loads(text)
+            # validate structure
+            for entry in parsed:
+                assert "item" in entry and "colors" in entry
+            return parsed
+        except (json.JSONDecodeError, AssertionError, KeyError) as e:
+            print(f"    Parse error (attempt {attempt+1}): {e}")
+            if 'text' in dir():
+                print(f"    Raw response: {text[:150]}")
         except Exception as e:
             print(f"    API error (attempt {attempt+1}): {e}")
             time.sleep(2)
     return None
 
 
+def build_fields_from_parsed(parsed):
+    """
+    parsed: [{"item": "pants", "colors": ["black"]}, ...]
+    Returns:
+        no_color_prompt: "pants . sneakers . a person"
+        color_gt: {"pants": ["black"], "sneakers": ["white"]}
+    """
+    items = [p["item"] for p in parsed]
+    color_gt = {p["item"]: p["colors"] for p in parsed}
+    no_color_prompt = " . ".join(items) + " . a person" if items else "a person"
+    return no_color_prompt, color_gt
 
-# python parse_with_claude.py -i .asset/CUHK-SYSU-TBPS_test -o cuhk_phrases_llm.json -n 50
-
-### python parse_with_claude.py -i .asset/CUHK-SYSU-TBPS_test -o cuhk_phrases_llm-all.json
-
-
-#### python parse_with_claude.py -i .asset/CUHK-SYSU-TBPS_test -o cuhk_phrases_llm_sampled.json -n 100
-
-# 출력:
-# Processing 50/2900 queries (step=58)
-# Indices: [0, 58, 116, ..., 2842]
 
 def main():
     parser = argparse.ArgumentParser(description="LLM-based phrase extraction for TBPS")
-    parser.add_argument("--input", "-i", type=str, required=True, help="Input TBPS label file")
-    parser.add_argument("--output", "-o", type=str, required=True, help="Output JSON file")
-    parser.add_argument("--num", "-n", type=int, default=-1, help="Number of queries (-1 for all)")
-    parser.add_argument("--api_key", type=str, default=None, help="Anthropic API key (or set ANTHROPIC_API_KEY env)")
+    parser.add_argument("--input", "-i", type=str, required=True)
+    parser.add_argument("--output", "-o", type=str, required=True)
+    parser.add_argument("--num", "-n", type=int, default=-1)
+    parser.add_argument("--api_key", type=str, default=None)
     args = parser.parse_args()
 
-    # API 클라이언트
-    if args.api_key:
-        client = anthropic.Anthropic(api_key=args.api_key)
-    else:
-        client = anthropic.Anthropic()
+    client = anthropic.Anthropic(api_key=args.api_key) if args.api_key else anthropic.Anthropic()
 
-    # 원본 파일 로드
     with open(args.input, "r") as f:
         raw_data = json.load(f)
 
     print(f"Loaded {len(raw_data)} entries from {args.input}")
 
-    # description 키 자동 감지 ("desrciption" 오타 대응)
+    # description 키 자동 감지
     if "desrciption" in raw_data[0]:
         desc_key = "desrciption"
     elif "descriptions" in raw_data[0]:
@@ -106,25 +116,19 @@ def main():
         desc_key = "description"
     print(f"Description key: '{desc_key}'")
 
-    # num_to_process = len(raw_data) if args.num == -1 else min(args.num, len(raw_data))
-    # print(f"Processing {num_to_process}/{len(raw_data)} queries...\n")
+    if args.num == -1:
+        indices = list(range(len(raw_data)))
+        step = 1
+    else:
+        step = max(1, len(raw_data) // args.num)
+        indices = list(range(0, len(raw_data), step))[:args.num]
+
+    print(f"Processing {len(indices)}/{len(raw_data)} queries (step={step})")
+    print(f"  Indices: [{indices[0]}, {indices[1]}, ..., {indices[-1]}]\n")
 
     output_data = []
     success_count = 0
     fail_count = 0
-
-    # for i in range(num_to_process):
-    #     entry = raw_data[i]
-
-    # 수정: interval 방식
-    if args.num == -1:
-        indices = list(range(len(raw_data)))
-    else:
-        step = max(1, len(raw_data) // args.num)
-        indices = list(range(0, len(raw_data), step))[:args.num]
-    
-    print(f"Processing {len(indices)}/{len(raw_data)} queries (step={step if args.num != -1 else 1})")
-    print(f"  Indices: [{indices[0]}, {indices[1]}, ..., {indices[-1]}]\n")
 
     for idx_count, i in enumerate(indices):
         entry = raw_data[i]
@@ -134,60 +138,44 @@ def main():
             "id": entry["id"],
             "pic_path": entry["pic_path"],
             "descriptions": descriptions,
-            "phrases_per_desc": [[], []],
+            "phrases_per_desc": [[], []],  # 원본 phrases (색상 포함, 참조용)
+            "grounding_prompt_desc1_no_color": "a person",
+            "grounding_prompt_desc2_no_color": "a person",
+            "color_gt_desc1": {},
+            "color_gt_desc2": {},
         }
 
         for d_idx in range(2):
             desc = descriptions[d_idx]
-            phrases = extract_phrases(client, desc)
+            parsed = extract_phrases(client, desc)
 
-            if phrases is not None:
-                new_entry["phrases_per_desc"][d_idx] = phrases
+            if parsed is not None:
+                # phrases_per_desc: 색상 포함 원본 (item + colors 조합)
+                new_entry["phrases_per_desc"][d_idx] = [
+                    (" ".join(p["colors"] + [p["item"]]) if p["colors"] else p["item"])
+                    for p in parsed
+                ]
+                no_color_prompt, color_gt = build_fields_from_parsed(parsed)
+                new_entry[f"grounding_prompt_desc{d_idx+1}_no_color"] = no_color_prompt
+                new_entry[f"color_gt_desc{d_idx+1}"] = color_gt
                 success_count += 1
             else:
                 print(f"  FAILED [{i}] desc{d_idx+1}: {desc[:60]}...")
                 fail_count += 1
 
-        # desc별 grounding prompt
-        for d_idx in range(2):
-            phrases = new_entry["phrases_per_desc"][d_idx]
-            if phrases:
-                new_entry[f"grounding_prompt_desc{d_idx+1}"] = " . ".join(phrases) + " . a person"
-            else:
-                new_entry[f"grounding_prompt_desc{d_idx+1}"] = "a person"
-
-        # merged prompt
-        all_phrases = []
-        for d_idx in range(2):
-            for p in new_entry["phrases_per_desc"][d_idx]:
-                if p not in all_phrases:
-                    all_phrases.append(p)
-        new_entry["merged_phrases"] = all_phrases
-        new_entry["grounding_prompt"] = " . ".join(all_phrases) + " . a person"
-
         output_data.append(new_entry)
 
-        # 진행상황
-        # if (i + 1) % 10 == 0 or i == 0:
-        #     print(f"[{i+1}/{num_to_process}] ID={entry['id']}, pic={entry['pic_path']}")
-        if (idx_count + 1) % 10 == 0 or idx_count == 0:
+        if (idx_count + 1) % 1 == 0 or idx_count == 0:
             print(f"[{idx_count+1}/{len(indices)}] ID={entry['id']}, pic={entry['pic_path']}")
             print(f"  D1: {descriptions[0][:70]}...")
-            print(f"    → {new_entry['phrases_per_desc'][0]}")
-            print(f"    → {new_entry['grounding_prompt_desc1']}")
+            print(f"    → no_color: {new_entry['grounding_prompt_desc1_no_color']}")
+            print(f"    → color_gt: {new_entry['color_gt_desc1']}")
             print(f"  D2: {descriptions[1][:70]}...")
-            print(f"    → {new_entry['phrases_per_desc'][1]}")
-            print(f"    → {new_entry['grounding_prompt_desc2']}")
-
-        # # 50개마다 중간 저장
-        # if (i + 1) % 50 == 0:
-        #     with open(args.output, "w") as f:
-        #         json.dump(output_data, f, indent=2, ensure_ascii=False)
-        #     print(f"\n  [중간 저장] {args.output} ({len(output_data)} entries)\n")
+            print(f"    → no_color: {new_entry['grounding_prompt_desc2_no_color']}")
+            print(f"    → color_gt: {new_entry['color_gt_desc2']}")
 
         time.sleep(0.05)
 
-    # 최종 저장
     with open(args.output, "w") as f:
         json.dump(output_data, f, indent=2, ensure_ascii=False)
 

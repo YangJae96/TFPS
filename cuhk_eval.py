@@ -187,45 +187,110 @@ def boxes_cxcywh_to_xyxy(boxes, img_w, img_h):
 
 
 
-def compute_matching_score(person_boxes, phrase_boxes, phrase_confs, phrase_labels, num_total_phrases):
-    scores = np.zeros(len(person_boxes))
+# def compute_matching_score(person_boxes, phrase_boxes, phrase_confs, phrase_labels, num_total_phrases):
+#     scores = np.zeros(len(person_boxes))
     
-    for i, p_box in enumerate(person_boxes):
-        matched_conf_sum = 0.0
-        for j, a_box in enumerate(phrase_boxes):
-            cx = (a_box[0] + a_box[2]) / 2
-            cy = (a_box[1] + a_box[3]) / 2
-            if p_box[0] <= cx <= p_box[2] and p_box[1] <= cy <= p_box[3]:
-                matched_conf_sum += phrase_confs[j]
+#     for i, p_box in enumerate(person_boxes):
+#         matched_conf_sum = 0.0
+#         for j, a_box in enumerate(phrase_boxes):
+#             cx = (a_box[0] + a_box[2]) / 2
+#             cy = (a_box[1] + a_box[3]) / 2
+#             if p_box[0] <= cx <= p_box[2] and p_box[1] <= cy <= p_box[3]:
+#                 matched_conf_sum += phrase_confs[j]
         
-        # 전체 phrase 개수로 나눠서 정규화 (0~1 범위)
-        scores[i] = matched_conf_sum / num_total_phrases if num_total_phrases > 0 else 0.0
+#         # 전체 phrase 개수로 나눠서 정규화 (0~1 범위)
+#         scores[i] = matched_conf_sum / num_total_phrases if num_total_phrases > 0 else 0.0
     
-    return scores
+#     return scores
 
-def compute_matching_score_fixed(person_boxes, phrase_boxes, phrase_confs, phrase_labels, phrases):
+# def compute_matching_score_fixed(person_boxes, phrase_boxes, phrase_confs, phrase_labels, phrases):
+
+#     scores = np.zeros(len(person_boxes))
+
+#     for i, p_box in enumerate(person_boxes):
+#         per_phrase_scores = []
+
+#         for phrase in phrases:
+#             max_conf = 0.0
+
+#             for j, a_box in enumerate(phrase_boxes):
+#                 if phrase_labels[j] != phrase:
+#                     continue
+
+#                 cx = (a_box[0] + a_box[2]) / 2
+#                 cy = (a_box[1] + a_box[3]) / 2
+
+#                 if p_box[0] <= cx <= p_box[2] and p_box[1] <= cy <= p_box[3]:
+#                     max_conf = max(max_conf, phrase_confs[j])
+
+#             per_phrase_scores.append(max_conf)
+
+#         scores[i] = np.mean(per_phrase_scores) if len(per_phrase_scores) > 0 else 0.0
+
+#     return scores
+
+# def compute_matching_score(person_boxes, phrase_boxes, phrase_confs, phrase_labels, num_total_phrases):
+    
+#     def compute_iou(box1, box2):
+#         ix1 = max(box1[0], box2[0])
+#         iy1 = max(box1[1], box2[1])
+#         ix2 = min(box1[2], box2[2])
+#         iy2 = min(box1[3], box2[3])
+#         inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+#         if inter == 0:
+#             return 0.0
+#         area1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
+#         area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
+#         return inter / (area1 + area2 - inter)
+
+#     scores = np.zeros(len(person_boxes))
+
+#     for i, p_box in enumerate(person_boxes):
+#         matched_conf_sum = 0.0
+#         for j, a_box in enumerate(phrase_boxes):
+#             iou = compute_iou(p_box, a_box)
+#             if iou > 0:
+#                 matched_conf_sum += phrase_confs[j]
+
+#         scores[i] = matched_conf_sum / num_total_phrases if num_total_phrases > 0 else 0.0
+
+#     return scores
+
+
+def compute_matching_score(person_boxes, phrase_boxes, phrase_confs, phrase_labels, num_total_phrases):
+
+    def compute_iou(box1, box2):
+        ix1 = max(box1[0], box2[0])
+        iy1 = max(box1[1], box2[1])
+        ix2 = min(box1[2], box2[2])
+        iy2 = min(box1[3], box2[3])
+        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if inter == 0:
+            return 0.0
+        area1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
+        area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
+        return inter / (area1 + area2 - inter)
+
+    # 각 phrase detection → 가장 IoU 높은 person에게 독점 할당
+    # person_assigned_confs[i] = person i에게 할당된 (phrase_label, conf) 리스트
+    person_assigned_confs = [[] for _ in range(len(person_boxes))]
+
+    for j, a_box in enumerate(phrase_boxes):
+        ious = [compute_iou(p_box, a_box) for p_box in person_boxes]
+        best_person = int(np.argmax(ious))
+        if ious[best_person] > 0:  # 아무도 안 겹치면 버림
+            person_assigned_confs[best_person].append((phrase_labels[j], phrase_confs[j]))
 
     scores = np.zeros(len(person_boxes))
-
-    for i, p_box in enumerate(person_boxes):
-        per_phrase_scores = []
-
-        for phrase in phrases:
-            max_conf = 0.0
-
-            for j, a_box in enumerate(phrase_boxes):
-                if phrase_labels[j] != phrase:
-                    continue
-
-                cx = (a_box[0] + a_box[2]) / 2
-                cy = (a_box[1] + a_box[3]) / 2
-
-                if p_box[0] <= cx <= p_box[2] and p_box[1] <= cy <= p_box[3]:
-                    max_conf = max(max_conf, phrase_confs[j])
-
-            per_phrase_scores.append(max_conf)
-
-        scores[i] = np.mean(per_phrase_scores) if len(per_phrase_scores) > 0 else 0.0
+    for i in range(len(person_boxes)):
+        # 같은 phrase 중복 할당 시 max conf만 사용
+        phrase_best = {}
+        for label, conf in person_assigned_confs[i]:
+            if label not in phrase_best or conf > phrase_best[label]:
+                phrase_best[label] = conf
+        
+        matched_conf_sum = sum(phrase_best.values())
+        scores[i] = matched_conf_sum / num_total_phrases if num_total_phrases > 0 else 0.0
 
     return scores
 
@@ -916,7 +981,7 @@ if __name__ == "__main__":
             if q["img_name"] == proto_img
         )
 
-        # if (q_idx+1)!=2597:
+        # if (q_idx+1)!=1984:
         #     continue
 
         # query = next(q for q in all_queries if q["pic_path"] == proto_img)
@@ -932,7 +997,11 @@ if __name__ == "__main__":
         query_id = query["id"]
         # query_prompt = query["grounding_prompt"]
 
-        query_prompt = query["grounding_prompt_desc1"]
+        # query_prompt = query["grounding_prompt_desc1"]
+
+        query_prompt = query["grounding_prompt_desc1_no_color"]
+
+        
         
         # query_prompt = query["descriptions"][0]  # desc1 기준
         print(f"\n[Query {q_idx+1}/{num_eval_queries}] ID={query_id}, prompt: {query_prompt[:]}...")
@@ -1005,17 +1074,39 @@ if __name__ == "__main__":
                         person_boxes, person_confs, iou_threshold=0.5
                     )
 
-
-                num_query_phrases = len(query["merged_phrases"])
+                
                 # num_query_phrases = len(query["phrases_per_desc"][0])
-                if len(person_boxes) > 0 and len(phrase_boxes) > 0:
-                    # match_scores = compute_matching_score(
-                    #     person_boxes, phrase_boxes,
-                    #     phrase_confs, phrase_labels,
-                    #     num_total_phrases=num_query_phrases
-                    # )
 
-                    match_scores = compute_matching_score_fixed(person_boxes, phrase_boxes, phrase_confs, phrase_labels, phrases)
+                # num_query_phrases = len(phrase_labels)
+                # num_query_phrases = len(set(phrase_labels)) 
+
+                num_query_phrases = len([p for p in normalized_query_prompt.split(" . ") 
+                         if p.strip().rstrip('.') and p.strip().rstrip('.') != "a person"])
+                if len(person_boxes) > 0 and len(phrase_boxes) > 0:
+                    match_scores = compute_matching_score(
+                        person_boxes, phrase_boxes,
+                        phrase_confs, phrase_labels,
+                        num_total_phrases=num_query_phrases
+                
+                    )
+                    # if img_name == "s11605.jpg":
+                    #     print("img_name == ",img_name)
+                    #     print("phrase_labels == ",set(phrase_labels))
+                    #     print("non-overlaped phrase_labels == ",set(phrase_labels))
+                    #     print("phrase_confs == ",phrase_confs)
+
+                    #     print("match_scores == ",match_scores)
+                    #     a=10
+
+                    # if (img_name == "s11532.jpg") or (img_name == "s5646.jpg"):
+                    #     print("img_name == ",img_name)
+                    #     print("phrase_labels == ",set(phrase_labels))
+                    #     print("non-overlaped phrase_labels == ",set(phrase_labels))
+                    #     print("phrase_confs == ",phrase_confs)
+
+                    #     print("match_scores == ",match_scores)
+
+                    # match_scores = compute_matching_score_fixed(person_boxes, phrase_boxes, phrase_confs, phrase_labels, phrases)
 
                     # match_scores = compute_matching_score_advanced(person_boxes, phrase_boxes, phrase_confs, phrase_labels, phrases)
 

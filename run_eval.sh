@@ -159,3 +159,6 @@ CUDA_VISIBLE_DEVICES=7 python cuhk_eval.py -c groundingdino/config/GroundingDINO
 
 CUDA_VISIBLE_DEVICES=7 python cuhk_eval.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_phrases_llm_sampled.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/claude-parsed-prompts-sampled100 --batch_size 8 --save_vis
 
+
+CUDA_VISIBLE_DEVICES=7 python cuhk_eval.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_phrases_llm-color-seperate100.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/cuhk_phrases_llm-color-seperate100-save1 --batch_size 8 --save_vis --save_phrase_crops
+
