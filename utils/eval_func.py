@@ -225,6 +225,7 @@ def evaluate_per_query_cuhk_g100(gallery_results, protoc, q_idx, return_details=
                     "phrase_boxes": np.asarray(result.get("phrase_boxes", np.empty((0, 4))), dtype=np.float32).copy(),
                     "phrase_confs": np.asarray(result.get("phrase_confs", np.empty((0,))), dtype=np.float32).copy(),
                     "phrase_labels": list(result.get("phrase_labels", [])),
+                    "phrase_color_infos": list(result.get("phrase_color_infos", [])),
                     "raw_phrase_boxes": np.asarray(result.get("raw_phrase_boxes", np.empty((0, 4))), dtype=np.float32).copy(),
                     "raw_phrase_confs": np.asarray(result.get("raw_phrase_confs", np.empty((0,))), dtype=np.float32).copy(),
                     "raw_phrase_labels": list(result.get("raw_phrase_labels", [])),

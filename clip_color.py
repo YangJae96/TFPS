@@ -69,7 +69,10 @@ def main():
 
     # CLIP 추론
     image_input = preprocess(crop).unsqueeze(0).to(device)
+
     text_tokens = tokenizer(templates).to(device)
+
+    print("image_input == ",image_input.shape)
 
     with torch.no_grad():
         img_feat = model.encode_image(image_input)
