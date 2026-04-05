@@ -535,13 +535,27 @@ def append_log_entry(log_lines, header, item_name, expected_phrases, phrase_deta
         phrase_det_iou = 0.0 if phrase_box is None or det_box is None else float(_compute_iou(phrase_box, det_box))
         color_info = detail.get("color_info", {})
         if color_info.get("has_color_gt"):
+            def _format_topk_item(item):
+                value = item.get("prob", item.get("ratio", item.get("score", None)))
+                if value is None:
+                    return f"{item.get('color', 'unknown')}:NA"
+                return f"{item.get('color', 'unknown')}:{float(value):.3f}"
+
             top3_text = ", ".join(
-                f"{item['color']}:{item['prob']:.3f}"
+                _format_topk_item(item)
                 for item in color_info.get("top3", [])
             )
+            primary_conf = color_info.get("pred_prob", color_info.get("pred_ratio", color_info.get("pred_score", None)))
+            primary_conf_text = "NA" if primary_conf is None else f"{float(primary_conf):.3f}"
+            primary_metric_name = "clip_prob" if color_info.get("pred_prob", None) is not None else (
+                "clip_ratio" if color_info.get("pred_ratio", None) is not None else "clip_score"
+            )
+            sim_text = ""
+            if color_info.get("pred_sim", None) is not None:
+                sim_text = f" clip_sim={float(color_info.get('pred_sim')):.3f}"
             clip_text = (
-                f" clip_pred={color_info.get('pred_color')} clip_prob={float(color_info.get('pred_prob') or 0.0):.3f}"
-                f" clip_sim={float(color_info.get('pred_sim') or 0.0):.3f} gt_colors={color_info.get('gt_colors', [])}"
+                f" clip_pred={color_info.get('pred_color')} {primary_metric_name}={primary_conf_text}"
+                f"{sim_text} gt_colors={color_info.get('gt_colors', [])}"
                 f" color_match={int(color_info.get('color_match', 0))} top3=[{top3_text}]"
             )
         else:

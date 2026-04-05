@@ -997,9 +997,9 @@ if __name__ == "__main__":
         query_id = query["id"]
         # query_prompt = query["grounding_prompt"]
 
-        # query_prompt = query["grounding_prompt_desc1"]
+        query_prompt = query["grounding_prompt_desc1"]
 
-        query_prompt = query["grounding_prompt_desc1_no_color"]
+        # query_prompt = query["grounding_prompt_desc1_no_color"]
 
         
         

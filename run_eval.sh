@@ -169,4 +169,21 @@ CUDA_VISIBLE_DEVICES=7 python cuhk_eval-with-clip.py -c groundingdino/config/Gro
 
 
 
-CUDA_VISIBLE_DEVICES=6 python cuhk_eval-with-clip.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_phrases_llm-color-seperate100.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/cuhk_phrases_llm-color-seperate100-vit-l-32 --batch_size 8 --save_vis --save_phrase_crops
+CUDA_VISIBLE_DEVICES=6 python cuhk_eval-with-clip.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_phrases_llm-color-seperate100.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/cuhk_phrases_llm-color-seperate100-vit-L14-336 --batch_size 8 --save_vis --save_phrase_crops
+
+
+CUDA_VISIBLE_DEVICES=5 python cuhk_eval-with-hsv.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_phrases_llm-color-seperate100.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/cuhk_phrases_llm-hsv-color-exp1- --batch_size 8 --save_vis --save_phrase_crops
+
+
+CUDA_VISIBLE_DEVICES=6 python cuhk_eval.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_phrases_llm_sampled.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/cuhk_phrase_org_prompt-base-exp1- --batch_size 8 --save_vis --save_phrase_crops
+
+
+
+
+
+
+CUDA_VISIBLE_DEVICES=6 python cuhk_eval.py -c groundingdino/config/GroundingDINO_SwinB_cfg.py -p weights/groundingdino_swinb_cogcoor.pth --phrase_json "cuhk_phrases_llm_sampled.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-base/cuhk_phrase_org_prompt-exp1- --batch_size 8 --save_vis --save_phrase_crops
+
+
+CUDA_VISIBLE_DEVICES=8 python cuhk_eval.py -c groundingdino/config/GroundingDINO_SwinB_cfg.py -p weights/groundingdino_swinb_cogcoor.pth --phrase_json "cuhk_phrases_llm_sampled.json" --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-base/cuhk_phrase_org_prompt-text-thres-0.15 --batch_size 8 --text_threshold 0.15
+
