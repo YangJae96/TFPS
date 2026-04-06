@@ -3,11 +3,20 @@ Ollama 로컬 LLM을 사용하여 TBPS description에서 clothing/accessory phra
 
 Usage:
     ollama serve
-    python parse_with_ollama.py -i .asset/CUHK-SYSU-TBPS_test -o cuhk_ollama-gt-all.json 
+    python parse_with_ollama.py -i .asset/CUHK-SYSU-TBPS_test -o cuhk_ollama-gt-all3.json 
     python parse_with_ollama.py -i .asset/CUHK-SYSU-TBPS_test -o cuhk_ollama.json
 
     python parse_with_ollama.py -i .asset/PRW-TBPS_test -o prw_ollama-gt-all.json 
 
+
+    # 기존 서버 종료
+    pkill ollama
+
+    # 특정 GPU 번호 지정해서 Ollama 서버 실행
+    CUDA_VISIBLE_DEVICES=7 ollama serve &
+
+    # 그 다음 스크립트 실행
+    python parse_with_ollama.py -i .asset/PRW-TBPS_test -o prw_ollama-gt-all2.json
 """
 
 import json
@@ -300,12 +309,12 @@ def main():
                 new_entry[f"color_gt_desc{d_idx+1}"] = color_gt
                 success_count += 1
             else:
-                print(f"  FAILED [{i}] desc{d_idx+1}: {desc[:60]}...")
+                print(f"  FAILED [{i}] desc{d_idx+1}: {desc[:]}...")
                 fail_count += 1
 
         output_data.append(new_entry)
 
-        if (idx_count + 1) % 10 == 0 or idx_count == 0:
+        if (idx_count + 1) % 100 == 0 or idx_count == 0:
             elapsed = time.time() - total_start
             avg = elapsed / (idx_count + 1)
             eta = avg * (len(indices) - idx_count - 1)

@@ -488,8 +488,12 @@ if __name__ == "__main__":
 
 
     # ===== CLIP 초기화 (전체 1회) =====
-    clip_model, _, clip_preprocess = open_clip.create_model_and_transforms("ViT-L-14-336", pretrained="openai")
-    clip_tokenizer = open_clip.get_tokenizer("ViT-L-14-336")
+    # clip_model, _, clip_preprocess = open_clip.create_model_and_transforms("ViT-L-14-336", pretrained="openai")
+    # clip_tokenizer = open_clip.get_tokenizer("ViT-L-14-336")
+
+    clip_model, _, clip_preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="openai")
+    clip_tokenizer = open_clip.get_tokenizer("ViT-B-32")
+    
     clip_model = clip_model.to(args.device).eval()
 
 

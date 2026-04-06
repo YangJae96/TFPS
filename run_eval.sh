@@ -194,6 +194,6 @@ CUDA_VISIBLE_DEVICES=8 python cuhk_eval-with-clip.py -c groundingdino/config/Gro
 
 
 
-CUDA_VISIBLE_DEVICES=9 python cuhk_eval-with-clip-ori.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_ollama-gt-all.json"  --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/ps-v10-ollama-based-json/all-query/ori-prompt-grounding --batch_size 8
+CUDA_VISIBLE_DEVICES=8 python cuhk_eval-with-clip-ori.py -c groundingdino/config/GroundingDINO_SwinT_OGC.py -p weights/groundingdino_swint_ogc.pth --phrase_json "cuhk_ollama-gt-all2.json"  --num_queries 2900 --dataset CUHK-SYSU --dataset_root /root/workplace/dataset/CUHK-SYSU -o exps/cuhksysu-tiny/ps-v10-ollama-based-json/all-query/ori-prompt-grounding-color-filtering-clip-B32 --batch_size 8
 
 
