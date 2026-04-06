@@ -135,6 +135,16 @@ def compute_matching_score_advanced(
 
     return scores
 
+def boxes_cxcywh_to_xyxy(boxes, img_w, img_h):
+    """
+    Grounding DINO 출력 (0~1 정규화 cxcywh) → 절대 좌표 xyxy 변환
+    """
+    boxes = boxes.clone()
+    boxes = boxes * torch.Tensor([img_w, img_h, img_w, img_h])
+    boxes[:, :2] -= boxes[:, 2:] / 2  # cx,cy → x1,y1
+    boxes[:, 2:] += boxes[:, :2]       # w,h → x2,y2
+    return boxes.numpy()
+
 def nms_person_boxes(person_boxes, person_confs, iou_threshold=0.5):
     if len(person_boxes) == 0:
         return person_boxes, person_confs, np.array([], dtype=int)

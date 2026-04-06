@@ -2,6 +2,7 @@ import argparse
 import os
 import sys
 import json
+import re
 import huepy as hue
 from datasets.build import build_dataset
 import pickle
@@ -39,6 +40,41 @@ import warnings
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 warnings.filterwarnings("ignore")
 
+
+def normalize_phrase_key(text):
+    return re.sub(r"\s+", " ", str(text).lower().strip().rstrip(".")).strip()
+
+
+def split_prompt_phrases(prompt, exclude_person=True):
+    normalized = normalize_caption(prompt)
+    phrases = [part.strip() for part in normalized.split(".") if part.strip()]
+    if exclude_person:
+        phrases = [p for p in phrases if normalize_phrase_key(p) != "a person"]
+    return phrases
+
+
+def build_phrase_canonical_map(processed_query, ori_query):
+    canonical_phrases = split_prompt_phrases(processed_query.get("grounding_prompt_desc1_no_color", ""), exclude_person=True)
+    mapping = {normalize_phrase_key(phrase): phrase for phrase in canonical_phrases}
+
+    ori_desc_phrases = []
+    if ori_query.get("phrases_per_desc"):
+        ori_desc_phrases = list(ori_query["phrases_per_desc"][0])
+    if not ori_desc_phrases:
+        ori_desc_phrases = split_prompt_phrases(ori_query.get("grounding_prompt_desc1", ""), exclude_person=True)
+
+    processed_desc_phrases = []
+    if processed_query.get("phrases_per_desc"):
+        processed_desc_phrases = list(processed_query["phrases_per_desc"][0])
+
+    for idx, canonical_phrase in enumerate(canonical_phrases):
+        if idx < len(ori_desc_phrases):
+            mapping[normalize_phrase_key(ori_desc_phrases[idx])] = canonical_phrase
+        if idx < len(processed_desc_phrases):
+            mapping[normalize_phrase_key(processed_desc_phrases[idx])] = canonical_phrase
+
+    return mapping, canonical_phrases
+
 class SubsetGalleryDataset:
     def __init__(self, annos):
         self.annotations = annos
@@ -51,7 +87,7 @@ class GalleryDataset(torch.utils.data.Dataset):
     def __init__(self, annotations):
         self.annotations = annotations
         self.transform = T.Compose([
-            T.RandomResize([800], max_size=1333),
+            T.RandomResize([600], max_size=900),
             T.ToTensor(),
             T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
         ])
@@ -178,50 +214,13 @@ def boxes_cxcywh_to_xyxy(boxes, img_w, img_h):
     boxes[:, 2:] += boxes[:, :2]       # w,h → x2,y2
     return boxes.numpy()
 
-# def compute_matching_score(person_boxes, phrase_boxes, phrase_confs, phrase_labels, num_total_phrases):
-
-#     def compute_iou(box1, box2):
-#         ix1 = max(box1[0], box2[0])
-#         iy1 = max(box1[1], box2[1])
-#         ix2 = min(box1[2], box2[2])
-#         iy2 = min(box1[3], box2[3])
-#         inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-#         if inter == 0:
-#             return 0.0
-#         area1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
-#         area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
-#         return inter / (area1 + area2 - inter)
-
-#     # 각 phrase detection → 가장 IoU 높은 person에게 독점 할당
-#     # person_assigned_confs[i] = person i에게 할당된 (phrase_label, conf) 리스트
-#     person_assigned_confs = [[] for _ in range(len(person_boxes))]
-
-#     for j, a_box in enumerate(phrase_boxes):
-#         ious = [compute_iou(p_box, a_box) for p_box in person_boxes]
-#         best_person = int(np.argmax(ious))
-#         if ious[best_person] > 0:  # 아무도 안 겹치면 버림
-#             person_assigned_confs[best_person].append((phrase_labels[j], phrase_confs[j]))
-
-#     scores = np.zeros(len(person_boxes))
-#     for i in range(len(person_boxes)):
-#         # 같은 phrase 중복 할당 시 max conf만 사용
-#         phrase_best = {}
-#         for label, conf in person_assigned_confs[i]:
-#             if label not in phrase_best or conf > phrase_best[label]:
-#                 phrase_best[label] = conf
-        
-#         matched_conf_sum = sum(phrase_best.values())
-#         scores[i] = matched_conf_sum / num_total_phrases if num_total_phrases > 0 else 0.0
-
-#     return scores
-
 def compute_matching_score(
     person_boxes, phrase_boxes, phrase_confs, phrase_labels,
     num_total_phrases,
     # CLIP 관련 인자
     image_pil=None,
     clip_model=None, clip_preprocess=None, clip_text_cache=None,
-    color_gt=None, device="cuda"
+    color_gt=None, phrase_canonical_map=None, device="cuda"
 ):
     use_clip = (image_pil is not None and clip_model is not None
                 and clip_text_cache is not None and color_gt is not None)
@@ -253,8 +252,9 @@ def compute_matching_score(
         # 같은 phrase 중복 시 max conf인 것만 유지
         phrase_best = {}  # label → (conf, box)
         for label, conf, box in person_assigned[i]:
-            if label not in phrase_best or conf > phrase_best[label][0]:
-                phrase_best[label] = (conf, box)
+            canonical_label = phrase_canonical_map.get(normalize_phrase_key(label), str(label)) if phrase_canonical_map else str(label)
+            if canonical_label not in phrase_best or conf > phrase_best[canonical_label][0]:
+                phrase_best[canonical_label] = (conf, box)
 
         matched_conf_sum = 0.0
         for label, (conf, box) in phrase_best.items():
@@ -343,52 +343,9 @@ def build_clip_text_cache(clip_model, tokenizer, color_gt, device):
         with torch.no_grad():
             text_feats = clip_model.encode_text(tokens)      # (N_colors, 512)
             text_feats = text_feats #/ text_feats.norm(dim=-1, keepdim=True)
-        clip_text_cache[phrase] = text_feats
+        clip_text_cache[normalize_phrase_key(phrase)] = text_feats
     return clip_text_cache
 
-
-# def clip_color_match(crop_pil, phrase_label, clip_model, clip_preprocess, clip_text_cache, color_gt, device):
-#     phrase_label = str(phrase_label)
-#     if phrase_label not in clip_text_cache:
-#         return {
-#             "has_color_gt": False,
-#             "color_match": 1,
-#             "pred_color": None,
-#             "pred_prob": None,
-#             "pred_sim": None,
-#             "gt_colors": list(color_gt.get(phrase_label, [])),
-#             "top3": [],
-#         }
-
-#     text_feats = clip_text_cache[phrase_label]
-#     gt_colors = [str(c).lower().strip() for c in color_gt.get(phrase_label, [])]
-
-#     image_input = clip_preprocess(crop_pil).unsqueeze(0).to(device)
-#     with torch.no_grad():
-#         img_feat = clip_model.encode_image(image_input)
-#         sims = (img_feat @ text_feats.T).squeeze(0)
-#         probs = sims.softmax(dim=0)
-
-#     top_idx = int(probs.argmax().item())
-#     top3_idx = torch.topk(probs, k=min(3, len(COLORS))).indices.tolist()
-#     pred_color = COLORS[top_idx]
-
-#     return {
-#         "has_color_gt": True,
-#         "color_match": 1 if pred_color in gt_colors else 0,
-#         "pred_color": pred_color,
-#         "pred_prob": float(probs[top_idx].item()),
-#         "pred_sim": float(sims[top_idx].item()),
-#         "gt_colors": gt_colors,
-#         "top3": [
-#             {
-#                 "color": COLORS[idx],
-#                 "prob": float(probs[idx].item()),
-#                 "sim": float(sims[idx].item()),
-#             }
-#             for idx in top3_idx
-#         ],
-#     }
 
 COLOR_NORMALIZE = {
     # → black
@@ -402,15 +359,16 @@ COLOR_NORMALIZE = {
     # → blue
     "light blue": "blue", "sky blue": "blue",
     # → white
-    "cream": "white", "ivory": "white", "off-white": "white",
+    "pale": "white", "cream": "white", "ivory": "white", "off-white": "white",
     # → maroon
     "burgundy": "maroon", "wine": "maroon", "dark red": "maroon",
     # → gray
-    "dark gray": "gray",
+    "grey": "gray", "dark gray": "gray", 
     # → orange
     "coral": "orange", "salmon": "orange",
     # → purple
     "lavender": "purple", "violet": "purple",
+
 }
 '''
 **결과:**
@@ -425,7 +383,7 @@ def normalize_color(color: str) -> str:
 
 
 def clip_color_match(crop_pil, phrase_label, clip_model, clip_preprocess, clip_text_cache, color_gt, device):
-    phrase_label = str(phrase_label)
+    phrase_label = normalize_phrase_key(phrase_label)
     if phrase_label not in clip_text_cache:
         return {
             "has_color_gt": False,
@@ -476,15 +434,16 @@ def clip_color_match(crop_pil, phrase_label, clip_model, clip_preprocess, clip_t
 
 
 
-def build_phrase_color_infos(image_pil, phrase_boxes, phrase_labels, clip_model, clip_preprocess, clip_text_cache, color_gt, device):
+def build_phrase_color_infos(image_pil, phrase_boxes, phrase_labels, clip_model, clip_preprocess, clip_text_cache, color_gt, phrase_canonical_map, device):
     infos = []
     for box, label in zip(phrase_boxes, phrase_labels):
+        canonical_label = phrase_canonical_map.get(normalize_phrase_key(label), str(label)) if phrase_canonical_map else str(label)
         x1, y1, x2, y2 = map(int, [box[0], box[1], box[2], box[3]])
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(image_pil.width, x2), min(image_pil.height, y2)
         if x2 > x1 and y2 > y1:
             crop = image_pil.crop((x1, y1, x2, y2))
-            info = clip_color_match(crop, label, clip_model, clip_preprocess, clip_text_cache, color_gt, device)
+            info = clip_color_match(crop, canonical_label, clip_model, clip_preprocess, clip_text_cache, color_gt, device)
         else:
             info = {
                 "has_color_gt": False,
@@ -492,9 +451,11 @@ def build_phrase_color_infos(image_pil, phrase_boxes, phrase_labels, clip_model,
                 "pred_color": None,
                 "pred_prob": None,
                 "pred_sim": None,
-                "gt_colors": list(color_gt.get(str(label), [])),
+                "gt_colors": list(color_gt.get(normalize_phrase_key(canonical_label), [])),
                 "top3": [],
             }
+        info["canonical_phrase"] = canonical_label
+        info["detected_phrase"] = str(label)
         infos.append(info)
     return infos
 
@@ -523,6 +484,8 @@ if __name__ == "__main__":
 
     parser.add_argument("--phrase_json", type=str,default='cuhk_sysu_tbps_phrases.json',
                         help="path to phrase JSON (e.g. prw_tbps_phrases.json)")
+    parser.add_argument("--ori_phrase_json", type=str, default="cuhk_phrases_llm_sampled.json",
+                        help="path to original phrase JSON with color phrases for GD prompts")
     parser.add_argument("--num_queries", type=int, default=500,
                         help="number of queries to evaluate")
     args = parser.parse_args()
@@ -538,8 +501,12 @@ if __name__ == "__main__":
 
 
     # ===== CLIP 초기화 (전체 1회) =====
-    clip_model, _, clip_preprocess = open_clip.create_model_and_transforms("ViT-L-14-336", pretrained="openai")
-    clip_tokenizer = open_clip.get_tokenizer("ViT-L-14-336")
+    # clip_model, _, clip_preprocess = open_clip.create_model_and_transforms("ViT-L-14-336", pretrained="openai")
+    # clip_tokenizer = open_clip.get_tokenizer("ViT-L-14-336")
+
+    clip_model, _, clip_preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="openai")
+    clip_tokenizer = open_clip.get_tokenizer("ViT-B-32")
+
     clip_model = clip_model.to(args.device).eval()
 
 
@@ -576,6 +543,11 @@ if __name__ == "__main__":
 
     with open(phrase_json_path, "r") as f:
         all_queries = json.load(f)
+
+
+    ori_phrase_json_path = args.ori_phrase_json
+    with open(ori_phrase_json_path, "r") as f:
+        ori_phrase_all_queries = json.load(f)
     
     
 
@@ -614,19 +586,24 @@ if __name__ == "__main__":
 
     # ===== 수정 코드 =====
     json_pic_map = {q["pic_path"]: q for q in all_queries}  # ← 추가
+    ori_json_pic_map = {q["pic_path"]: q for q in ori_phrase_all_queries}
     print(f"\nEvaluating up to {len(json_pic_map)} queries on {len(gallery_annos)} gallery images")
 
     evaluated_count = 0
 
     for q_idx in range(len(protoc["Query"])):  # ← 프로토콜 전체 순회
+        if evaluated_count >= num_eval_queries:
+            break
+
         proto_query = protoc["Query"][q_idx]
         proto_img = proto_query["imname"][0,0][0]
 
         # JSON에 없으면 스킵 (빠름, GD 안 돌림)
         if proto_img not in json_pic_map:
             continue
-        
-        query = json_pic_map[proto_img]  # ← dict로 O(1) 검색
+
+        query = json_pic_map[proto_img]
+        ori_query = ori_json_pic_map.get(proto_img, query)
         evaluated_count += 1
 
         q_start = time.time()
@@ -639,19 +616,18 @@ if __name__ == "__main__":
         # if (q_idx+1)!=1984:
         #     continue
 
-        # 수정: 없으면 스킵
-        query_match = [q for q in all_queries if q["pic_path"] == proto_img]
-        if not query_match:
-            print(f"  [SKIP] {proto_img} not in phrase JSON")
-            continue
-        query = query_match[0]
-
         query_id = query["id"]
+
         query_prompt = query["grounding_prompt_desc1_no_color"]
+        gd_query_prompt = ori_query.get("grounding_prompt_desc1", query_prompt)
 
         
         ######################## Load query color prompt ###########################################################
-        query_color_map = query["color_gt_desc1"]
+        query_color_map = {
+            normalize_phrase_key(k): list(v)
+            for k, v in query.get("color_gt_desc1", {}).items()
+        }
+        phrase_canonical_map, scoring_phrases = build_phrase_canonical_map(query, ori_query)
 
         
 
@@ -661,10 +637,11 @@ if __name__ == "__main__":
         
         
         # query_prompt = query["descriptions"][0]  # desc1 기준
-        print(f"\n[Query {q_idx+1}/{num_eval_queries}] ID={query_id}, prompt: {query_prompt[:]}...")
+        print(f"\n[Query {q_idx+1}/{num_eval_queries}] ID={query_id}, GD prompt: {gd_query_prompt[:]}...")
+        print(f"  Canonical no-color prompt: {query_prompt}")
 
         text_encode_start = time.time()
-        normalized_query_prompt, tokenized_caption, text_dict_cache = build_text_dict_cache(model, query_prompt, device=args.device)
+        normalized_query_prompt, tokenized_caption, text_dict_cache = build_text_dict_cache(model, gd_query_prompt, device=args.device)
         text_encode_time = time.time() - text_encode_start
         print(f"  Cached text features in {text_encode_time:.3f}s")
 
@@ -730,8 +707,7 @@ if __name__ == "__main__":
                         person_boxes, person_confs, iou_threshold=0.5
                     )
 
-                num_query_phrases = len([p for p in normalized_query_prompt.split(" . ") 
-                         if p.strip().rstrip('.') and p.strip().rstrip('.') != "a person"])
+                num_query_phrases = len(scoring_phrases)
                 phrase_color_infos = build_phrase_color_infos(
                     image_pil=image_pil,
                     phrase_boxes=phrase_boxes,
@@ -740,18 +716,11 @@ if __name__ == "__main__":
                     clip_preprocess=clip_preprocess,
                     clip_text_cache=clip_text_cache,
                     color_gt=query_color_map,
+                    phrase_canonical_map=phrase_canonical_map,
                     device=args.device,
                 ) if len(phrase_boxes) > 0 else []
 
                 if len(person_boxes) > 0 and len(phrase_boxes) > 0:
-                    # match_scores = compute_matching_score(
-                    #     person_boxes, phrase_boxes,
-                    #     phrase_confs, phrase_labels,
-                    #     num_total_phrases=num_query_phrases
-                
-                    # )
-
-
                     match_scores = compute_matching_score(
                         person_boxes, phrase_boxes, phrase_confs, phrase_labels,
                         num_total_phrases=num_query_phrases,
@@ -760,17 +729,18 @@ if __name__ == "__main__":
                         clip_preprocess=clip_preprocess,
                         clip_text_cache=clip_text_cache,
                         color_gt=query_color_map,
+                        phrase_canonical_map=phrase_canonical_map,
                         device=args.device,
                     )
-                    if (img_name == "s11532.jpg") or (img_name == "s5646.jpg"):
-                        print("img_name == ",img_name)
-                        print("phrase_labels == ",phrase_labels)
-                        print("non-overlaped phrase_labels == ",set(phrase_labels))
-                        print("phrase_confs == ",phrase_confs)
+                    # if (img_name == "s11532.jpg") or (img_name == "s5646.jpg"):
+                    #     print("img_name == ",img_name)
+                    #     print("phrase_labels == ",phrase_labels)
+                    #     print("non-overlaped phrase_labels == ",set(phrase_labels))
+                    #     print("phrase_confs == ",phrase_confs)
 
-                        print("query_color_map == ",query_color_map)
-                        print("clip_text_cache == ",clip_text_cache)
-                        print("match_scores == ",match_scores)
+                    #     print("query_color_map == ",query_color_map)
+                    #     print("clip_text_cache == ",clip_text_cache)
+                    #     print("match_scores == ",match_scores)
                 elif len(person_boxes) > 0:
                     match_scores = np.zeros(len(person_boxes))
                 else:
@@ -862,6 +832,7 @@ if __name__ == "__main__":
         all_query_results.append({
             "query_id": query_id,
             "query_prompt": query_prompt,
+            "gd_query_prompt": gd_query_prompt,
             "gallery_results": gallery_results,
             "eval": {
                 "det_rate": float(det_rate),
@@ -922,14 +893,20 @@ if __name__ == "__main__":
     create_query_eval_plots(eval_summary, plot_path)
     print(f"Saved per-query evaluation plot to {plot_path}")
 
-    print("\nOverall mean detection performance across queries:")
-    print(f"  Mean AP:                  {eval_summary['ap_mean']:.2%} +- {eval_summary['ap_std']:.2%}")
-    print(f"  Mean Recall(det_rate):    {eval_summary['det_rate_mean']:.2%} +- {eval_summary['det_rate_std']:.2%}")
-    print(f"  Mean detected images:     {eval_summary['n_detected_mean']:.1f}/{gallery_size}")
-    print(f"  Mean positive-score imgs: {eval_summary['n_with_score_mean']:.1f}/{gallery_size}")
+    # print(
+    #     "\nOverall mean metrics across queries: "
+    #     f"AP={eval_summary['ap_mean']:.2%} +- {eval_summary['ap_std']:.2%} | "
+    #     f"Recall={eval_summary['det_rate_mean']:.2%} +- {eval_summary['det_rate_std']:.2%} | "
+    #     f"Re-ID mAP={eval_summary['reid_ap_mean']:.2%} +- {eval_summary['reid_ap_std']:.2%} | "
+    #     f"top1={eval_summary['reid_top1_mean']:.2%} +- {eval_summary['reid_top1_std']:.2%}"
+    # )
 
-    print("\nOverall mean re-ID performance across queries:")
-    print(f"  Mean re-ID mAP:           {eval_summary['reid_ap_mean']:.2%} +- {eval_summary['reid_ap_std']:.2%}")
-    print(f"  Mean re-ID top1:          {eval_summary['reid_top1_mean']:.2%} +- {eval_summary['reid_top1_std']:.2%}")
+    print(
+        "\nOverall mean metrics across queries: "
+        f"AP={eval_summary['ap_mean']:.2%}  | "
+        f"Recall={eval_summary['det_rate_mean']:.2%} | "
+        f"Re-ID mAP={eval_summary['reid_ap_mean']:.2%} | "
+        f"top1={eval_summary['reid_top1_mean']:.2%} "
+    )
 
     print("\nDone! Each query was evaluated independently, and the per-query detection distribution has been saved.")
